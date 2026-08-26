@@ -13,6 +13,9 @@ const closedShift = {
   closedAt,
   closedBy: 'staff',
   visitCount: 12,
+  plainVisitCount: 10,
+  subscriptionSaleCount: 2,
+  subscriptionSaleTotal: 1600,
   paymentCount: 3,
   cashTotal: 650,
   cardTotal: 300,
@@ -30,7 +33,8 @@ describe('formatShiftCloseReport', () => {
     expect(text).toContain('✅');
     expect(text).not.toContain('автоматично');
     expect(text).toContain('👤 Оксана');
-    expect(text).toContain('🚪 Візитів: 12');
+    expect(text).toContain('🚪 Візитів за вже купленим абонементом: 10');
+    expect(text).toContain('🛒 Продано абонементів: 2');
     expect(text).toContain('950');
     expect(text).toContain('650');
     expect(text).toContain('300');

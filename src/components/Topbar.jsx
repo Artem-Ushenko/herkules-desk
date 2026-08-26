@@ -78,8 +78,9 @@ export default function Topbar({ screen, backupStatus, shift }) {
             <h2>Закрити зміну?</h2>
             <ul className="shift-summary">
               <li><span>Співробітник</span><strong>👤 {shift.staff}</strong></li>
-              <li><span>Візитів</span><strong>{closePreview.visitCount}</strong></li>
-              <li><span>Оплат</span><strong>{closePreview.paymentCount} на {fmtMoney(closePreview.total)}</strong></li>
+              <li><span>Візитів за вже купленим абонементом</span><strong>{closePreview.plainVisitCount}</strong></li>
+              <li><span>Продано абонементів</span><strong>{closePreview.subscriptionSaleCount} на {fmtMoney(closePreview.subscriptionSaleTotal)}</strong></li>
+              <li><span>Оплат разом</span><strong>{closePreview.paymentCount} на {fmtMoney(closePreview.total)}</strong></li>
               <li><span>· готівкою</span><strong>{fmtMoney(closePreview.cashTotal)}</strong></li>
               <li><span>· карткою</span><strong>{fmtMoney(closePreview.cardTotal)}</strong></li>
               <li><span>Розмінна на початку</span><strong>{fmtMoney(shift.openingCash ?? 0)}</strong></li>

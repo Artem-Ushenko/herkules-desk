@@ -59,17 +59,43 @@ export async function removeStaffName(name) {
 // Експортується окремо від closeRecord, щоб екран закриття міг показати
 // попередній підсумок (і очікувану готівку) ще ДО фактичного закриття зміни.
 export async function summarize(shift) {
-  const [visits, payments] = await Promise.all([
+  const [visits, shiftPayments, allPayments] = await Promise.all([
     getAllByIndex(STORES.visits, 'shiftId', shift.id),
-    getAllByIndex(STORES.payments, 'shiftId', shift.id)
+    getAllByIndex(STORES.payments, 'shiftId', shift.id),
+    getAll(STORES.payments)
   ]);
+
+  // Скасовані оплати не рахуються у звіті зовсім — ні сума, ні кількість:
+  // ні сам скасований платіж, ні компенсуючий запис скасування/відновлення
+  // (SalesScreen.jsx reversalPayment) — це бухгалтерське коригування, а не
+  // нова оплата. Стан («скасовано й не відновлено») визначається по ВСІХ
+  // платежах, а не лише цієї зміни — скасувати можна й оплату з минулої
+  // зміни (SalesScreen фільтрує лише по даті, не по зміні).
+  const reversedIds = new Set(allPayments.map((p) => p.reversalOf).filter(Boolean));
+  const cancelledIds = new Set(
+    allPayments.filter((r) => r.reversalOf && !reversedIds.has(r.id)).map((r) => r.reversalOf)
+  );
+  const counted = shiftPayments.filter((p) => !p.reversalOf && !cancelledIds.has(p.id));
+
   // cashAmount/cardAmount — платежі після впровадження розділеної оплати;
   // старі записи (лише method+amount) рахуються цілком одним способом.
-  const cashTotal = payments.reduce((sum, p) => sum + (p.cashAmount ?? (p.method === 'cash' ? p.amount : 0)), 0);
-  const cardTotal = payments.reduce((sum, p) => sum + (p.cardAmount ?? (p.method === 'card' ? p.amount : 0)), 0);
+  const cashTotal = counted.reduce((sum, p) => sum + (p.cashAmount ?? (p.method === 'cash' ? p.amount : 0)), 0);
+  const cardTotal = counted.reduce((sum, p) => sum + (p.cardAmount ?? (p.method === 'card' ? p.amount : 0)), 0);
+
+  // Покупка абонемента (tariffId ставить лише sellSubscription, на відміну
+  // від пакета тренера) — окремо від простого візиту за вже придбаним
+  // абонементом: клієнт, що сьогодні ж купив абонемент, у «простих» візитах
+  // більше не рахується.
+  const subscriptionSales = counted.filter((p) => p.tariffId);
+  const buyerIds = new Set(subscriptionSales.map((p) => p.clientId));
+  const plainVisitCount = visits.filter((v) => !buyerIds.has(v.clientId)).length;
+
   return {
     visitCount: visits.length,
-    paymentCount: payments.length,
+    plainVisitCount,
+    subscriptionSaleCount: subscriptionSales.length,
+    subscriptionSaleTotal: subscriptionSales.reduce((sum, p) => sum + p.amount, 0),
+    paymentCount: counted.length,
     cashTotal,
     cardTotal,
     total: cashTotal + cardTotal

@@ -39,8 +39,9 @@ export function formatShiftCloseReport(shift) {
     `${bySystem ? '🔴' : '✅'} Зміну закрито о ${fmtTime(shift.closedAt)}` +
       (bySystem ? ' <b>автоматично системою</b> (не закрили вручну)' : ''),
     `👤 ${esc(shift.staff)} · відкрито о ${fmtTime(shift.openedAt)}`,
-    `🚪 Візитів: ${shift.visitCount}`,
-    `💰 Оплат: ${shift.paymentCount} на суму <b>${money(shift.total)}</b> ` +
+    `🚪 Візитів за вже купленим абонементом: ${shift.plainVisitCount}`,
+    `🛒 Продано абонементів: ${shift.subscriptionSaleCount} на суму ${money(shift.subscriptionSaleTotal)}`,
+    `💰 Оплат разом: ${shift.paymentCount} на суму <b>${money(shift.total)}</b> ` +
       `(готівка ${money(shift.cashTotal)} · картка ${money(shift.cardTotal)})`
   ];
   if (!bySystem) {
