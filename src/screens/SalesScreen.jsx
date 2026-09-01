@@ -4,11 +4,12 @@
 // на практиці касир іноді натискає не той варіант.
 
 import { useEffect, useState } from 'react';
-import { STORES, getAll, put, CANCEL_REASONS } from '../db.js';
+import { STORES, getAll, get, put, CANCEL_REASONS } from '../db.js';
 import { toISODate } from '../access.js';
 import { fmtMoney, fmtDateTime, downloadCSV, paymentSplit } from '../utils.js';
 import ArmedButton from '../components/ArmedButton.jsx';
 import { currentShiftId } from '../shifts.js';
+import { debitTrainerPackage, creditTrainerPackage } from '../subscriptions.js';
 
 function defaultFrom() {
   const now = new Date();
@@ -75,12 +76,14 @@ export default function SalesScreen() {
   const [to, setTo] = useState(toISODate(new Date()));
   const [payments, setPayments] = useState([]);
   const [names, setNames] = useState(new Map());
+  const [clientsById, setClientsById] = useState(new Map());
   const [confirmingId, setConfirmingId] = useState(null);
 
   const load = async () => {
     const [ps, clients] = await Promise.all([getAll(STORES.payments), getAll(STORES.clients)]);
     setPayments(ps);
     setNames(new Map(clients.map((c) => [c.id, c.name])));
+    setClientsById(new Map(clients.map((c) => [c.id, c])));
   };
 
   useEffect(() => { load(); }, []);
@@ -107,13 +110,26 @@ export default function SalesScreen() {
       cardAmount: p.amount < 0 ? card : -card,
       item: p.item,
       tariffId: p.tariffId,
+      trainerId: p.trainerId,
+      sessions: p.sessions,
       note,
       reversalOf: p.id,
       shiftId: await currentShiftId()
     };
   };
 
+  // Оплату за пакет тренера (trainerId+sessions) можна скасувати лише поки
+  // всі оплачені нею заняття ще непроведені (сидять у sessionsLeft клієнта) —
+  // canCancelTrainerPayment нижче дублює цю ж перевірку для кнопки. Якщо
+  // частина вже проведена, спершу тренер має сам скасувати проведення в
+  // картці клієнта (subscriptions.js: cancelTrainerSessions) — касир більше
+  // не може «протягнути» скасування оплати повз тренера.
   const cancelPayment = async (p, reason) => {
+    if (p.trainerId && p.sessions) {
+      const client = await get(STORES.clients, p.clientId);
+      if (!client) return;
+      await debitTrainerPackage(client, p.sessions);
+    }
     await put(STORES.payments, await reversalPayment(p, 'скасування · ' + reason));
     setConfirmingId(null);
     load();
@@ -121,7 +137,12 @@ export default function SalesScreen() {
 
   // Відновлення оплати: ще один компенсуючий запис, що повертає суму назад —
   // сам запис скасування (розділ 2: історичні записи не редагуються) не чіпається.
+  // Куплені заняття повертаються в пакет клієнта симетрично до cancelPayment.
   const restorePayment = async (p) => {
+    if (p.trainerId && p.sessions) {
+      const client = await get(STORES.clients, p.clientId);
+      if (client) await creditTrainerPackage(client, p.sessions);
+    }
     await put(STORES.payments, await reversalPayment(p, 'відновлення'));
     load();
   };
@@ -130,6 +151,15 @@ export default function SalesScreen() {
   // записом — рахується по ВСІХ платежах, а не лише у видимому періоді, щоб
   // компенсацію не можна було «загубити» зміною фільтра дат і скасувати двічі.
   const reversedIds = new Set(payments.map((p) => p.reversalOf).filter(Boolean));
+
+  // Кнопка «Скасувати оплату» для пакета тренера доступна лише поки на
+  // рахунку клієнта досить непроведених занять, щоб покрити цю покупку —
+  // інакше показуємо підказку замість кнопки (див. коментар над cancelPayment).
+  const canCancelTrainerPayment = (p) => {
+    if (!p.trainerId || !p.sessions) return true;
+    const left = clientsById.get(p.clientId)?.trainerPackage?.sessionsLeft ?? 0;
+    return left >= p.sessions;
+  };
 
   return (
     <>
@@ -163,13 +193,19 @@ export default function SalesScreen() {
               <td><MethodCell payment={p} onSaved={load} /></td>
               <td>
                 {p.amount > 0 && !reversedIds.has(p.id) && confirmingId !== p.id && (
-                  <button
-                    type="button"
-                    title="Оплата залишиться в списку, але її суму компенсує новий запис зі знаком мінус — виторг за період зменшиться. Сам запис оплати не змінюється."
-                    onClick={() => setConfirmingId(p.id)}
-                  >
-                    Скасувати оплату
-                  </button>
+                  canCancelTrainerPayment(p) ? (
+                    <button
+                      type="button"
+                      title="Оплата залишиться в списку, але її суму компенсує новий запис зі знаком мінус — виторг за період зменшиться. Сам запис оплати не змінюється."
+                      onClick={() => setConfirmingId(p.id)}
+                    >
+                      Скасувати оплату
+                    </button>
+                  ) : (
+                    <span className="muted" title="Спершу тренер має скасувати проведення відповідної кількості вже відмічених тренувань у картці клієнта (розділ «Тренер») — щойно вони повернуться на рахунок клієнта як непроведені, оплату можна буде скасувати.">
+                      Не можна скасувати: частина занять уже проведена
+                    </span>
+                  )
                 )}
                 {confirmingId === p.id && (
                   <div className="cancel-confirm">

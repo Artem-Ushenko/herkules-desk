@@ -8,7 +8,7 @@ import { evaluateAccess, formatDate, toISODate } from '../access.js';
 import { listOpenVisits } from '../visits.js';
 import {
   sellSubscription, freezeSubscription, unfreezeSubscription, editSubscription, FREEZE_REASONS,
-  getTrainerPrice, sellTrainerPackage, markTrainerSessionUsed, editTrainerPackage, getTrainers
+  getTrainerPrice, sellTrainerPackage, markTrainerSessionUsed, cancelTrainerSessions, getTrainers
 } from '../subscriptions.js';
 import { barcodeSVG } from '../barcode.js';
 import { qrSVG } from '../qr.js';
@@ -174,11 +174,7 @@ function TrainerBox({ client, reload, flashMsg }) {
   const [splitPay, setSplitPay] = useState(false);
   const [cashAmount, setCashAmount] = useState('');
   const [cardAmount, setCardAmount] = useState('');
-  const [editing, setEditing] = useState(false);
-  const [etTotal, setEtTotal] = useState('');
-  const [etLeft, setEtLeft] = useState('');
-  const [etPrice, setEtPrice] = useState('');
-  const [etTrainerId, setEtTrainerId] = useState('');
+  const [cancelCount, setCancelCount] = useState('1');
 
   useEffect(() => { getTrainerPrice().then(setPrice); }, []);
   useEffect(() => { getTrainers().then(setTrainers); }, []);
@@ -193,24 +189,15 @@ function TrainerBox({ client, reload, flashMsg }) {
   const splitCash = Number(cashAmount) || 0;
   const splitCard = Number(cardAmount) || 0;
   const splitDelta = splitCash + splitCard - total;
+  // Скільки вже проведених (відмічених) занять ще не скасовано тренером —
+  // саме їх можна повернути клієнту в залишок через cancelTrainerSessions.
+  const usedCount = pkg ? pkg.sessionsTotal - pkg.sessionsLeft : 0;
+  const cancelN = Math.max(0, Math.round(Number(cancelCount)) || 0);
 
-  const startEdit = () => {
-    setEtTotal(String(pkg.sessionsTotal));
-    setEtLeft(String(pkg.sessionsLeft));
-    setEtPrice(String(pkg.pricePerSession));
-    setEtTrainerId(pkg.trainerId || '');
-    setEditing(true);
-  };
-
-  const saveEdit = async () => {
+  const cancelSessions = async (n) => {
     try {
-      await editTrainerPackage(client, {
-        sessionsTotal: Number(etTotal),
-        sessionsLeft: Number(etLeft),
-        pricePerSession: Number(etPrice),
-        trainerId: etTrainerId
-      });
-      setEditing(false);
+      await cancelTrainerSessions(client, n);
+      setCancelCount('1');
       reload();
     } catch (e) { flashMsg(e.message, true); }
   };
@@ -232,34 +219,38 @@ function TrainerBox({ client, reload, flashMsg }) {
     <>
       <h2 style={{ marginTop: '1.25rem' }}>Тренер (персональні заняття)</h2>
       {pkg ? (
-        editing ? (
-          <div className="inline-form wrap">
-            <select value={etTrainerId} onChange={(e) => setEtTrainerId(e.target.value)}>
-              <option value="">— тренер —</option>
-              {trainers.map((t) => <option key={t.id} value={t.id}>{t.name}{t.archivedAt ? ' (архів)' : ''}</option>)}
-            </select>
-            <input type="number" placeholder="Всього" min={0} style={{ width: 90 }} value={etTotal} onChange={(e) => setEtTotal(e.target.value)} />
-            <input type="number" placeholder="Залишок" min={0} style={{ width: 90 }} value={etLeft} onChange={(e) => setEtLeft(e.target.value)} />
-            <input type="number" placeholder="Ціна/заняття" min={0} style={{ width: 100 }} value={etPrice} onChange={(e) => setEtPrice(e.target.value)} />
-            <button type="button" className="btn-primary" onClick={saveEdit}>Зберегти</button>
-            <button type="button" onClick={() => setEditing(false)}>Скасувати</button>
+        <>
+          <div className={'sub-info status-' + (pkg.sessionsLeft > 0 ? 'ok' : 'deny')}>
+            <div className="sub-title">Пакет тренувань · {pkg.trainerName || '—'}</div>
+            <div>Залишилось: {pkg.sessionsLeft} з {pkg.sessionsTotal}</div>
+            <div className="muted">Ціна за заняття: {fmtMoney(pkg.pricePerSession)}</div>
           </div>
-        ) : (
-          <>
-            <div className={'sub-info status-' + (pkg.sessionsLeft > 0 ? 'ok' : 'deny')}>
-              <div className="sub-title">Пакет тренувань · {pkg.trainerName || '—'}</div>
-              <div>Залишилось: {pkg.sessionsLeft} з {pkg.sessionsTotal}</div>
-              <div className="muted">Ціна за заняття: {fmtMoney(pkg.pricePerSession)}</div>
+          <div className="inline-form">
+            <button type="button" disabled={pkg.sessionsLeft <= 0} onClick={async () => {
+              try { await markTrainerSessionUsed(client); reload(); }
+              catch (e) { flashMsg(e.message, true); }
+            }}>Відмітити тренування</button>
+          </div>
+          {usedCount > 0 && (
+            <div className="inline-form" style={{ marginTop: 8 }}>
+              <span className="muted">Проведено, ще не скасовано: {usedCount}</span>
+              <input
+                type="number" min={1} max={usedCount} style={{ width: 70 }}
+                value={cancelCount} onChange={(e) => setCancelCount(e.target.value)}
+              />
+              <button
+                type="button" className="small"
+                disabled={cancelN < 1 || cancelN > usedCount}
+                onClick={() => cancelSessions(cancelN)}
+              >Скасувати проведення</button>
+              <ArmedButton
+                label="Скасувати всі проведені"
+                confirmLabel={`Скасувати всі ${usedCount} проведені тренування?`}
+                onConfirm={() => cancelSessions(usedCount)}
+              />
             </div>
-            <div className="inline-form">
-              <button type="button" disabled={pkg.sessionsLeft <= 0} onClick={async () => {
-                try { await markTrainerSessionUsed(client); reload(); }
-                catch (e) { flashMsg(e.message, true); }
-              }}>Відмітити тренування</button>
-              <button type="button" className="small" onClick={startEdit}>✏️ Редагувати</button>
-            </div>
-          </>
-        )
+          )}
+        </>
       ) : (
         <p className="muted">Пакету тренувань ще немає</p>
       )}
