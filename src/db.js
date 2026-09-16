@@ -136,6 +136,28 @@ export async function nextCardId(prefix) {
   return prefix + String(n).padStart(4, '0');
 }
 
+// Зміна номера картки (id — ключ сховища clients). Записи visits/payments
+// зберігають clientId просто як поле (не каскад БД), тому їх треба
+// перенести окремо; trainerSessions не мають індексу по clientId —
+// перебираємо весь короткий лог. Штрихкод/QR на картці друкуються з
+// client.id щоразу наново (ClientsScreen.printCard), тож повторний друк
+// після перенумерації не потрібен окремо готувати.
+export async function renameClientCard(oldId, newId) {
+  const client = await get(STORES.clients, oldId);
+  if (!client) throw new Error(`Картка ${oldId} не знайдена`);
+  if (await get(STORES.clients, newId)) throw new Error(`Картка ${newId} вже зайнята`);
+  await put(STORES.clients, { ...client, id: newId });
+  const [visits, payments, sessions] = await Promise.all([
+    getAllByIndex(STORES.visits, 'clientId', oldId),
+    getAllByIndex(STORES.payments, 'clientId', oldId),
+    getAll(STORES.trainerSessions)
+  ]);
+  for (const v of visits) await put(STORES.visits, { ...v, clientId: newId });
+  for (const p of payments) await put(STORES.payments, { ...p, clientId: newId });
+  for (const s of sessions.filter((s) => s.clientId === oldId)) await put(STORES.trainerSessions, { ...s, clientId: newId });
+  await remove(STORES.clients, oldId);
+}
+
 // Повний знімок бази для бекапу (розділ 6)
 export async function exportSnapshot() {
   const [clients, visits, payments, tariffs, shifts, trainers, trainerSessions] = await Promise.all([

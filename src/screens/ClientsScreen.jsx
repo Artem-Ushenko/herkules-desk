@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { CONFIG } from '../config.js';
-import { STORES, get, getAll, getAllByIndex, put, remove, nextCardId } from '../db.js';
+import { STORES, get, getAll, getAllByIndex, put, remove, nextCardId, renameClientCard } from '../db.js';
 import { evaluateAccess, formatDate, toISODate } from '../access.js';
 import { listOpenVisits } from '../visits.js';
 import {
@@ -387,7 +387,11 @@ function ClientCard({ id }) {
   }
 
   if (editing) {
-    return <ClientForm client={client} onDone={() => { setEditing(false); load(); }} onBack={() => setEditing(false)} />;
+    return <ClientForm client={client} onDone={(saved) => {
+      setEditing(false);
+      if (saved.id === id) load();
+      else location.hash = '#clients/' + saved.id;
+    }} onBack={() => setEditing(false)} />;
   }
 
   const s = client.subscription;
@@ -636,7 +640,14 @@ function ClientForm({ client, presetId = '', onDone, onBack }) {
         return;
       }
     } else {
-      finalId = c.id;
+      if (!finalId) {
+        setError('Номер картки не може бути порожнім');
+        return;
+      }
+      if (finalId !== c.id && await get(STORES.clients, finalId)) {
+        setError(`Картка ${finalId} вже зайнята`);
+        return;
+      }
     }
     const updated = {
       ...c,
@@ -650,6 +661,14 @@ function ClientForm({ client, presetId = '', onDone, onBack }) {
       consentAt: consent ? (c.consentAt || new Date().toISOString()) : '',
       createdAt: c.createdAt || new Date().toISOString()
     };
+    if (!isNew && finalId !== c.id) {
+      try {
+        await renameClientCard(c.id, finalId);
+      } catch (err) {
+        setError(err.message);
+        return;
+      }
+    }
     await put(STORES.clients, updated);
     onDone(updated);
   };
@@ -667,7 +686,7 @@ function ClientForm({ client, presetId = '', onDone, onBack }) {
       {error && <div className="banner warn-banner">{error}</div>}
       <form className="edit-form" onSubmit={submit}>
         <label className="form-row">Номер картки
-          <input type="text" value={id} disabled={!isNew} placeholder="авто" onChange={(e) => setId(e.target.value)} />
+          <input type="text" value={id} placeholder="авто" onChange={(e) => setId(e.target.value)} />
         </label>
         <label className="form-row">Тип
           <select value={type} onChange={(e) => setType(e.target.value)}>
