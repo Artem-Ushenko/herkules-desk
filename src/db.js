@@ -55,8 +55,8 @@ function migrate(db, oldVersion, transaction) {
       transaction.objectStore(STORES.payments).createIndex('shiftId', 'shiftId');
       // falls through
     }
-    // v3: облік тренерів (subscriptions.js: sellTrainerPackage/markTrainerSessionUsed) —
-    // реєстр тренерів + лог проведених персональних занять (для зп, TrainersScreen.jsx)
+    // v3: облік тренерів (subscriptions.js: sellTrainerPackage) — реєстр тренерів
+    // + лог зарахованих персональних занять (для зп, TrainersScreen.jsx)
     case 2: {
       db.createObjectStore(STORES.trainers, { keyPath: 'id' });
       const trainerSessions = db.createObjectStore(STORES.trainerSessions, { keyPath: 'id' });

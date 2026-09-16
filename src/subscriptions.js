@@ -172,10 +172,10 @@ export async function setTrainerArchived(id, archived) {
 }
 
 // Скільки занять кожен тренер провів за місяць (monthISO 'YYYY-MM') — джерело
-// для розрахунку зарплати (TrainersScreen.jsx). Рахується з логу trainerSessions
-// (пишеться в markTrainerSessionUsed), а не з покупок — оплачені наперед заняття
-// зараховуються тренеру лише коли фактично проведені й не скасовані самим
-// тренером (cancelledAt — cancelTrainerSessions).
+// для розрахунку зарплати (TrainersScreen.jsx). Рахується з логу trainerSessions,
+// куди запис пишеться одразу при продажу (sellTrainerPackage/creditTrainerPackage)
+// — а не з фактичного відвідування — і не враховує скасовані (cancelledAt —
+// cancelTrainerSessions/debitTrainerPackage).
 export async function getTrainerMonthlyStats(monthISO = new Date().toISOString().slice(0, 7)) {
   const [trainers, log] = await Promise.all([getAll(STORES.trainers), getAll(STORES.trainerSessions)]);
   return trainers
@@ -186,56 +186,130 @@ export async function getTrainerMonthlyStats(monthISO = new Date().toISOString()
     .sort((a, b) => a.name.localeCompare(b.name, 'uk'));
 }
 
-// Тренер каже скасувати проведення N (або всіх) уже відмічених тренувань
-// цього клієнта — помилково відмітили, чи домовились по-іншому. Найновіші
-// відмітки анулюються (лишаються в лозі, не видаляються — щоб зберегти
-// слід — лише позначаються cancelledAt), більше не рахуються в зп тренера
-// (getTrainerMonthlyStats), а самі заняття повертаються клієнту в залишок
-// пакету як ще не проведені. Це єдиний спосіб «звільнити» оплату для
-// cancelPayment (SalesScreen), коли частина куплених занять уже проведена —
-// касир сам більше нічого в пакеті клієнта не редагує.
-export async function cancelTrainerSessions(client, count) {
+// Картка тренера (TrainerCard.jsx): детальна розбивка зарахованих (нескасованих)
+// занять по клієнтах — за місяць, якщо передано monthISO, інакше за весь час.
+// Дозволяє порахувати «скільки проведено і з ким», а clientId у кожному рядку —
+// щоб з картки тренера можна було відкрити клієнта чи скасувати його заняття
+// (cancelTrainerSessions(client, n, trainerId)).
+export async function getTrainerClientBreakdown(trainerId, monthISO = null) {
+  const log = await getAll(STORES.trainerSessions);
+  const active = log.filter((l) => l.trainerId === trainerId && !l.cancelledAt && (!monthISO || l.date.slice(0, 7) === monthISO));
+  const byClient = new Map();
+  for (const l of active) {
+    const entry = byClient.get(l.clientId) || { clientId: l.clientId, clientName: l.clientName, count: 0, lastDate: l.date };
+    entry.count += 1;
+    if (l.date > entry.lastDate) entry.lastDate = l.date;
+    byClient.set(l.clientId, entry);
+  }
+  return [...byClient.values()].sort((a, b) => b.count - a.count || a.clientName.localeCompare(b.clientName, 'uk'));
+}
+
+// Зарахування тренеру відбувається одразу при продажу (sellTrainerPackage) —
+// цей запис у trainerSessions лише СКАСОВУЄ N (найновіших) уже зарахованих
+// занять клієнта з конкретним тренером: адмін/тренер каже «ці заняття не
+// рахувати» (помилка продажу, домовились по-іншому тощо). Знімає їх зі
+// статистики зарплати (getTrainerMonthlyStats: !cancelledAt) і одночасно
+// зменшує ОБИДВА sessionsTotal/sessionsLeft клієнта — на відміну від
+// debitTrainerPackage (скасування конкретного платежу), тут не прив'язано
+// до одного платежу: клієнт міг купувати заняття в цього тренера кількома
+// платежами (вони зливаються в один пул), тому скасовуються найновіші N
+// незалежно від того, яким платежем вони куплені.
+// trainerId — необов'язковий: за замовчуванням поточний тренер пакета
+// клієнта, але можна вказати явно (картка тренера), щоб скасувати заняття
+// з тренером, з яким клієнт уже не працює (trainerId пакета змінився).
+export async function cancelTrainerSessions(client, count, trainerId) {
   const pkg = client.trainerPackage;
   if (!pkg) throw new Error('Немає пакету тренувань');
+  const tId = trainerId || pkg.trainerId;
   const n = Math.round(Number(count));
   if (!n || n < 1) throw new Error('Вкажіть кількість тренувань (мінімум 1)');
+  if (n > pkg.sessionsLeft) throw new Error('Недостатньо занять на рахунку клієнта');
   const log = await getAll(STORES.trainerSessions);
   const active = log
-    .filter((l) => l.trainerId === pkg.trainerId && l.clientId === client.id && !l.cancelledAt)
+    .filter((l) => l.trainerId === tId && l.clientId === client.id && !l.cancelledAt)
     .sort((a, b) => b.date.localeCompare(a.date));
-  if (n > active.length) throw new Error(`Проведено лише ${active.length} тренувань, які ще не скасовано`);
+  if (n > active.length) throw new Error(`Зараховано лише ${active.length} тренувань з цим тренером, які ще не скасовано`);
   const toCancel = active.slice(0, n);
   for (const l of toCancel) await put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
-  client.trainerPackage = { ...pkg, sessionsLeft: pkg.sessionsLeft + toCancel.length };
+  client.trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal - n, sessionsLeft: pkg.sessionsLeft - n };
   await put(STORES.clients, client);
-  return toCancel.length;
+  return n;
 }
 
 // Оплату за пакет тренувань (SalesScreen: cancelPayment) можна скасувати
-// лише поки всі оплачені нею заняття ще «на рахунку» клієнта непроведеними —
-// перевіряється (SalesScreen) звичайним sessionsLeft >= payment.sessions, а
-// сам відкат — симетричний до нарахування в sellTrainerPackage.
-export async function debitTrainerPackage(client, sessions) {
+// лише поки на рахунку клієнта залишилось досить нескасованих занять, щоб
+// покрити цю покупку (sessionsLeft >= sessions). Заодно (best-effort, не
+// строго — trainerId переданий з платежу) анулює стільки ж найновіших
+// записів у trainerSessions, щоб зарплата тренера не рахувала скасовану
+// покупку; якщо записів менше (старий пакет, куплений ще до автоматичного
+// зарахування) — не заважає скасувати сам платіж.
+export async function debitTrainerPackage(client, sessions, trainerId) {
   const pkg = client.trainerPackage;
-  if (!pkg || pkg.sessionsLeft < sessions) throw new Error('Недостатньо непроведених занять на рахунку клієнта');
+  if (!pkg || pkg.sessionsLeft < sessions) throw new Error('Недостатньо занять на рахунку клієнта для скасування');
+  if (trainerId) {
+    const log = await getAll(STORES.trainerSessions);
+    const active = log
+      .filter((l) => l.trainerId === trainerId && l.clientId === client.id && !l.cancelledAt)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    for (const l of active.slice(0, sessions)) await put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
+  }
   client.trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal - sessions, sessionsLeft: pkg.sessionsLeft - sessions };
   await put(STORES.clients, client);
 }
 
 // Відновлення раніше скасованої оплати (SalesScreen: restorePayment) —
-// повертає ту саму кількість занять назад у пакет.
-export async function creditTrainerPackage(client, sessions) {
+// повертає ту саму кількість занять назад у пакет і знову зараховує їх
+// тренеру (нові записи в trainerSessions — старі, скасовані, лишаються
+// в лозі як слід, симетрично до sellTrainerPackage).
+export async function creditTrainerPackage(client, sessions, trainerId) {
   const pkg = client.trainerPackage || {
     sessionsTotal: 0, sessionsLeft: 0, pricePerSession: 0, trainerId: null, trainerName: null, purchasedAt: new Date().toISOString()
   };
   client.trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal + sessions, sessionsLeft: pkg.sessionsLeft + sessions };
   await put(STORES.clients, client);
+  if (trainerId) {
+    const trainer = await requireTrainer(trainerId).catch(() => null);
+    await logTrainerSessions({ trainerId, trainerName: trainer?.name || null, clientId: client.id, clientName: client.name, count: sessions });
+  }
+}
+
+// ТИМЧАСОВО: пряме редагування кількості занять у пакеті (виправити помилково
+// введену кількість) — в обхід звичайного шляху через продаж/скасування
+// проведення. Прибрати, коли поточні розбіжності в залишках буде виправлено.
+export async function editTrainerPackage(client, { sessionsTotal, sessionsLeft }) {
+  const pkg = client.trainerPackage;
+  if (!pkg) throw new Error('Немає пакету тренувань');
+  const total = Math.round(Number(sessionsTotal));
+  const left = Math.round(Number(sessionsLeft));
+  if (!Number.isFinite(total) || total < 0) throw new Error('Некоректна кількість занять');
+  if (!Number.isFinite(left) || left < 0 || left > total) throw new Error('Залишок має бути від 0 до загальної кількості');
+  client.trainerPackage = { ...pkg, sessionsTotal: total, sessionsLeft: left };
+  await put(STORES.clients, client);
+  return client.trainerPackage;
+}
+
+// Пише count записів у trainerSessions — «зарахування» тренеру (джерело
+// getTrainerMonthlyStats і картки тренера). Викликається одразу при продажу
+// (sellTrainerPackage) та при відновленні скасованої оплати
+// (creditTrainerPackage) — в обох випадках заняття вважається зарахованим
+// одразу після опрацювання платежу, без окремого підтвердження проведення.
+async function logTrainerSessions({ trainerId, trainerName, clientId, clientName, count }) {
+  const now = new Date().toISOString();
+  for (let i = 0; i < count; i++) {
+    await put(STORES.trainerSessions, {
+      id: crypto.randomUUID(), trainerId, trainerName, clientId, clientName, date: now
+    });
+  }
 }
 
 // Продаж: якщо пакет уже є, нові заняття додаються до залишку (а не заміняють
 // його) — на відміну від sellSubscription, де новий тариф заміняє попередній.
 // trainerId — обов'язково: до якого конкретно тренера куплено заняття
 // (у пулі показується останній; ім'я в оплаті (item) лишається назавжди).
+// Усі count занять зараховуються тренеру ОДРАЗУ (лог trainerSessions) —
+// без окремого підтвердження проведення; якщо частина не відбудеться,
+// адмін/тренер скасовує потрібну кількість (cancelTrainerSessions) з картки
+// клієнта чи картки тренера, або скасовує сам платіж (SalesScreen).
 export async function sellTrainerPackage(client, { sessions, pricePerSession, trainerId, method, cashAmount, cardAmount, note = '' }) {
   const count = Math.round(Number(sessions));
   if (!count || count < 1) throw new Error('Вкажіть кількість тренувань (мінімум 1)');
@@ -280,41 +354,20 @@ export async function sellTrainerPackage(client, { sessions, pricePerSession, tr
     item: `Тренер ${trainer.name} (${count} трен. × ${fmtMoneyPlain(perSession)} ₴)`,
     // trainerId+sessions — не для показу, а щоб скасування оплати (SalesScreen)
     // могло знайти й анулювати відповідну кількість занять у trainerSessions
-    // (voidTrainerSessionsForPayment) замість того, щоб вони й далі рахувались
-    // у зп тренера попри скасовану оплату.
+    // (debitTrainerPackage) замість того, щоб вони й далі рахувались у зп
+    // тренера попри скасовану оплату.
     trainerId: trainer.id,
     sessions: count,
     note,
     shiftId: await currentShiftId()
   };
   await put(STORES.payments, payment);
+  await logTrainerSessions({ trainerId: trainer.id, trainerName: trainer.name, clientId: client.id, clientName: client.name, count });
   return payment;
 }
 
 function fmtMoneyPlain(n) {
   return Math.round(Number(n) || 0).toLocaleString('uk-UA');
-}
-
-// Відмітка одного використаного заняття (тренер провів заняття з клієнтом) —
-// пише запис у trainerSessions (лог для зп, getTrainerMonthlyStats), окремо
-// від зменшення залишку в пулі клієнта.
-export async function markTrainerSessionUsed(client) {
-  const pkg = client.trainerPackage;
-  if (!pkg) throw new Error('Немає пакету тренувань');
-  if (pkg.sessionsLeft <= 0) throw new Error('Тренування вичерпано');
-  client.trainerPackage = { ...pkg, sessionsLeft: pkg.sessionsLeft - 1 };
-  await put(STORES.clients, client);
-  if (pkg.trainerId) {
-    await put(STORES.trainerSessions, {
-      id: crypto.randomUUID(),
-      trainerId: pkg.trainerId,
-      trainerName: pkg.trainerName,
-      clientId: client.id,
-      clientName: client.name,
-      date: new Date().toISOString()
-    });
-  }
-  return client.trainerPackage;
 }
 
 // Клієнти, чий абонемент закінчується найближчими днями — список для дзвінків

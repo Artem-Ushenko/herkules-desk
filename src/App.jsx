@@ -116,7 +116,7 @@ export default function App() {
       <main id="screens">
         {route.screen === 'desk' && <DeskScreen />}
         {route.screen === 'clients' && <ClientsScreen param={route.param} />}
-        {route.screen === 'trainers' && <TrainersScreen />}
+        {route.screen === 'trainers' && <TrainersScreen param={route.param} />}
         {route.screen === 'sales' && <SalesScreen />}
         {route.screen === 'journal' && <JournalScreen />}
         {route.screen === 'settings' && (

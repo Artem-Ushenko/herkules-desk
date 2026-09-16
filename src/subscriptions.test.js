@@ -1,10 +1,13 @@
-// Регресійні тести для алгоритму скасування пакета тренувань:
-// - оплату можна скасувати (debitTrainerPackage) лише поки куплені нею
-//   заняття ще непроведені (сидять у sessionsLeft клієнта);
-// - якщо частина вже проведена (відмічена), спершу тренер має сам
-//   скасувати їх проведення (cancelTrainerSessions) — це повертає заняття
-//   в залишок клієнта і прибирає їх зі статистики зарплати
-//   (getTrainerMonthlyStats), і лише тоді оплату можна скасувати.
+// Регресійні тести для пакета персональних тренувань: заняття зараховуються
+// тренеру ОДРАЗУ при продажу (без окремого підтвердження проведення), і
+// можуть бути скасовані двома шляхами:
+// - cancelTrainerSessions (картка клієнта/тренера) — скасовує N найновіших
+//   зарахованих занять клієнта з конкретним тренером, знімає їх зі
+//   статистики зарплати (getTrainerMonthlyStats) і зменшує sessionsTotal/
+//   sessionsLeft клієнта;
+// - debitTrainerPackage (SalesScreen: cancelPayment) — скасування самої
+//   оплати, дозволене лише поки на рахунку клієнта досить нескасованих
+//   занять, щоб її покрити (sessionsLeft >= payment.sessions).
 
 import { describe, it, expect, vi } from 'vitest';
 
@@ -31,72 +34,105 @@ vi.mock('./db.js', () => {
 
 const { STORES, put } = await import('./db.js');
 const {
-  addTrainer, sellTrainerPackage, markTrainerSessionUsed, getTrainerMonthlyStats,
+  addTrainer, sellTrainerPackage, getTrainerMonthlyStats, getTrainerClientBreakdown,
   cancelTrainerSessions, debitTrainerPackage, creditTrainerPackage
 } = await import('./subscriptions.js');
 
-describe('пакет тренувань: скасування оплати заблоковане, поки заняття проведені', () => {
-  it('debitTrainerPackage відмовляє, доки тренер не скасує проведені заняття, і працює після', async () => {
+const monthISO = new Date().toISOString().slice(0, 7);
+
+describe('пакет тренувань: автоматичне зарахування тренеру при продажу', () => {
+  it('sellTrainerPackage одразу зараховує всі куплені заняття в статистику тренера', async () => {
     const trainer = await addTrainer('Тренер А');
     const client = { id: 'c1', type: 'member', name: 'Клієнт' };
     await put(STORES.clients, client);
 
-    const payment = await sellTrainerPackage(client, {
-      sessions: 3, pricePerSession: 400, trainerId: trainer.id, method: 'cash'
-    });
-    expect(client.trainerPackage.sessionsLeft).toBe(3);
-
-    await markTrainerSessionUsed(client);
-    await markTrainerSessionUsed(client);
-    expect(client.trainerPackage.sessionsLeft).toBe(1);
-
-    const monthISO = new Date().toISOString().slice(0, 7);
-    let stats = await getTrainerMonthlyStats(monthISO);
-    expect(stats.find((t) => t.id === trainer.id).count).toBe(2);
-
-    // Оплату скасувати не можна: на рахунку лише 1 непроведене заняття з 3 куплених
-    await expect(debitTrainerPackage(client, payment.sessions)).rejects.toThrow();
-
-    // Тренер каже скасувати проведення обох занять
-    const cancelled = await cancelTrainerSessions(client, 2);
-    expect(cancelled).toBe(2);
-    expect(client.trainerPackage.sessionsLeft).toBe(3);
-
-    stats = await getTrainerMonthlyStats(monthISO);
-    expect(stats.find((t) => t.id === trainer.id).count).toBe(0);
-
-    // Тепер оплату скасувати можна — весь пакет іде на нуль
-    await debitTrainerPackage(client, payment.sessions);
-    expect(client.trainerPackage.sessionsTotal).toBe(0);
-    expect(client.trainerPackage.sessionsLeft).toBe(0);
-
-    // Відновлення оплати повертає куплені заняття назад
-    await creditTrainerPackage(client, payment.sessions);
+    await sellTrainerPackage(client, { sessions: 3, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
     expect(client.trainerPackage.sessionsTotal).toBe(3);
     expect(client.trainerPackage.sessionsLeft).toBe(3);
+
+    const stats = await getTrainerMonthlyStats(monthISO);
+    expect(stats.find((t) => t.id === trainer.id).count).toBe(3);
+
+    const breakdown = await getTrainerClientBreakdown(trainer.id);
+    expect(breakdown).toEqual([{ clientId: 'c1', clientName: 'Клієнт', count: 3, lastDate: expect.any(String) }]);
   });
 
-  it('debitTrainerPackage дозволяє скасувати оплату одразу, якщо жодне заняття ще не проведено', async () => {
+  it('cancelTrainerSessions скасовує N зарахованих занять і знімає їх зі статистики', async () => {
     const trainer = await addTrainer('Тренер Б');
     const client = { id: 'c2', type: 'member', name: 'Клієнт 2' };
     await put(STORES.clients, client);
 
-    const payment = await sellTrainerPackage(client, {
-      sessions: 5, pricePerSession: 400, trainerId: trainer.id, method: 'cash'
-    });
-    await debitTrainerPackage(client, payment.sessions);
-    expect(client.trainerPackage.sessionsTotal).toBe(0);
-    expect(client.trainerPackage.sessionsLeft).toBe(0);
+    await sellTrainerPackage(client, { sessions: 5, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+
+    const cancelled = await cancelTrainerSessions(client, 2, trainer.id);
+    expect(cancelled).toBe(2);
+    expect(client.trainerPackage.sessionsTotal).toBe(3);
+    expect(client.trainerPackage.sessionsLeft).toBe(3);
+
+    const stats = await getTrainerMonthlyStats(monthISO);
+    expect(stats.find((t) => t.id === trainer.id).count).toBe(3);
   });
 
-  it('cancelTrainerSessions не дозволяє скасувати більше, ніж фактично проведено', async () => {
+  it('cancelTrainerSessions відмовляє скасувати більше, ніж зараховано клієнту', async () => {
     const trainer = await addTrainer('Тренер В');
     const client = { id: 'c3', type: 'member', name: 'Клієнт 3' };
     await put(STORES.clients, client);
 
     await sellTrainerPackage(client, { sessions: 2, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
-    await markTrainerSessionUsed(client);
+    await expect(cancelTrainerSessions(client, 3, trainer.id)).rejects.toThrow();
+  });
 
-    await expect(cancelTrainerSessions(client, 2)).rejects.toThrow();
+  it('debitTrainerPackage (скасування оплати) відмовляє, якщо частину вже скасовано, і працює після повного скасування', async () => {
+    const trainer = await addTrainer('Тренер Г');
+    const client = { id: 'c4', type: 'member', name: 'Клієнт 4' };
+    await put(STORES.clients, client);
+
+    const payment = await sellTrainerPackage(client, { sessions: 3, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+
+    // Тренер скасовує 2 з 3 (напр. картка тренера) — на рахунку лишається 1,
+    // а платіж покривав 3: скасувати платіж не можна.
+    await cancelTrainerSessions(client, 2, trainer.id);
+    await expect(debitTrainerPackage(client, payment.sessions, trainer.id)).rejects.toThrow();
+
+    // Клієнт купує ще 2 (пул поповнюється до 3) — тепер платіж можна скасувати.
+    await sellTrainerPackage(client, { sessions: 2, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    expect(client.trainerPackage.sessionsLeft).toBe(3);
+
+    await debitTrainerPackage(client, payment.sessions, trainer.id);
+    expect(client.trainerPackage.sessionsTotal).toBe(0);
+    expect(client.trainerPackage.sessionsLeft).toBe(0);
+
+    const stats = await getTrainerMonthlyStats(monthISO);
+    expect(stats.find((t) => t.id === trainer.id).count).toBe(0);
+  });
+
+  it('creditTrainerPackage (відновлення оплати) повертає заняття й знову зараховує тренеру', async () => {
+    const trainer = await addTrainer('Тренер Ґ');
+    const client = { id: 'c5', type: 'member', name: 'Клієнт 5' };
+    await put(STORES.clients, client);
+
+    const payment = await sellTrainerPackage(client, { sessions: 4, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    await debitTrainerPackage(client, payment.sessions, trainer.id);
+    expect(client.trainerPackage.sessionsTotal).toBe(0);
+
+    await creditTrainerPackage(client, payment.sessions, trainer.id);
+    expect(client.trainerPackage.sessionsTotal).toBe(4);
+    expect(client.trainerPackage.sessionsLeft).toBe(4);
+
+    const stats = await getTrainerMonthlyStats(monthISO);
+    expect(stats.find((t) => t.id === trainer.id).count).toBe(4);
+  });
+
+  it('debitTrainerPackage не блокує скасування старого пакета без логу занять (best-effort void)', async () => {
+    const trainer = await addTrainer('Тренер Д');
+    const client = {
+      id: 'c6', type: 'member', name: 'Клієнт 6',
+      trainerPackage: { sessionsTotal: 2, sessionsLeft: 2, pricePerSession: 400, trainerId: trainer.id, trainerName: trainer.name, purchasedAt: new Date().toISOString() }
+    };
+    await put(STORES.clients, client);
+
+    await debitTrainerPackage(client, 2, trainer.id);
+    expect(client.trainerPackage.sessionsTotal).toBe(0);
+    expect(client.trainerPackage.sessionsLeft).toBe(0);
   });
 });

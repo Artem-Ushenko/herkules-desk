@@ -8,7 +8,7 @@ import { evaluateAccess, formatDate, toISODate } from '../access.js';
 import { listOpenVisits } from '../visits.js';
 import {
   sellSubscription, freezeSubscription, unfreezeSubscription, editSubscription, FREEZE_REASONS,
-  getTrainerPrice, sellTrainerPackage, markTrainerSessionUsed, cancelTrainerSessions, getTrainers
+  getTrainerPrice, sellTrainerPackage, cancelTrainerSessions, editTrainerPackage, getTrainers
 } from '../subscriptions.js';
 import { barcodeSVG } from '../barcode.js';
 import { qrSVG } from '../qr.js';
@@ -164,6 +164,10 @@ function Flash({ flash }) {
 // (client.subscription): продаж не заміняє й не продовжує абонемент, кількість
 // занять вказується щоразу при продажу, ціна за заняття тягнеться з Налаштувань
 // (subscriptions.js: getTrainerPrice), але може бути змінена тут перед продажем.
+// Усі куплені заняття зараховуються тренеру одразу при оплаті (без окремого
+// підтвердження проведення) — «Скасувати» повертає їх, якщо частина не
+// відбудеться; той самий cancelTrainerSessions доступний і з картки тренера
+// (TrainerCard.jsx) для будь-якого її клієнта.
 function TrainerBox({ client, reload, flashMsg }) {
   const pkg = client.trainerPackage;
   const [price, setPrice] = useState(null);
@@ -175,6 +179,9 @@ function TrainerBox({ client, reload, flashMsg }) {
   const [cashAmount, setCashAmount] = useState('');
   const [cardAmount, setCardAmount] = useState('');
   const [cancelCount, setCancelCount] = useState('1');
+  const [editingPkg, setEditingPkg] = useState(false);
+  const [pkgTotal, setPkgTotal] = useState('');
+  const [pkgLeft, setPkgLeft] = useState('');
 
   useEffect(() => { getTrainerPrice().then(setPrice); }, []);
   useEffect(() => { getTrainers().then(setTrainers); }, []);
@@ -189,15 +196,26 @@ function TrainerBox({ client, reload, flashMsg }) {
   const splitCash = Number(cashAmount) || 0;
   const splitCard = Number(cardAmount) || 0;
   const splitDelta = splitCash + splitCard - total;
-  // Скільки вже проведених (відмічених) занять ще не скасовано тренером —
-  // саме їх можна повернути клієнту в залишок через cancelTrainerSessions.
-  const usedCount = pkg ? pkg.sessionsTotal - pkg.sessionsLeft : 0;
   const cancelN = Math.max(0, Math.round(Number(cancelCount)) || 0);
 
   const cancelSessions = async (n) => {
     try {
       await cancelTrainerSessions(client, n);
       setCancelCount('1');
+      reload();
+    } catch (e) { flashMsg(e.message, true); }
+  };
+
+  const openEditPkg = () => {
+    setPkgTotal(String(pkg.sessionsTotal));
+    setPkgLeft(String(pkg.sessionsLeft));
+    setEditingPkg(true);
+  };
+
+  const saveEditPkg = async () => {
+    try {
+      await editTrainerPackage(client, { sessionsTotal: pkgTotal, sessionsLeft: pkgLeft });
+      setEditingPkg(false);
       reload();
     } catch (e) { flashMsg(e.message, true); }
   };
@@ -220,33 +238,41 @@ function TrainerBox({ client, reload, flashMsg }) {
       <h2 style={{ marginTop: '1.25rem' }}>Тренер (персональні заняття)</h2>
       {pkg ? (
         <>
-          <div className={'sub-info status-' + (pkg.sessionsLeft > 0 ? 'ok' : 'deny')}>
-            <div className="sub-title">Пакет тренувань · {pkg.trainerName || '—'}</div>
-            <div>Залишилось: {pkg.sessionsLeft} з {pkg.sessionsTotal}</div>
-            <div className="muted">Ціна за заняття: {fmtMoney(pkg.pricePerSession)}</div>
-          </div>
-          <div className="inline-form">
-            <button type="button" disabled={pkg.sessionsLeft <= 0} onClick={async () => {
-              try { await markTrainerSessionUsed(client); reload(); }
-              catch (e) { flashMsg(e.message, true); }
-            }}>Відмітити тренування</button>
-          </div>
-          {usedCount > 0 && (
+          {editingPkg ? (
+            <div className="inline-form">
+              <label>Всього: <input type="number" min={0} style={{ width: 70 }}
+                value={pkgTotal} onChange={(e) => setPkgTotal(e.target.value)} /></label>
+              <label>Залишок: <input type="number" min={0} style={{ width: 70 }}
+                value={pkgLeft} onChange={(e) => setPkgLeft(e.target.value)} /></label>
+              <button type="button" className="btn-primary" onClick={saveEditPkg}>Зберегти</button>
+              <button type="button" onClick={() => setEditingPkg(false)}>Скасувати</button>
+            </div>
+          ) : (
+            <>
+              <div className={'sub-info status-' + (pkg.sessionsLeft > 0 ? 'ok' : 'deny')}>
+                <div className="sub-title">Пакет тренувань · {pkg.trainerName || '—'}</div>
+                <div>Зараховано тренеру: {pkg.sessionsLeft} з {pkg.sessionsTotal}</div>
+                <div className="muted">Ціна за заняття: {fmtMoney(pkg.pricePerSession)}</div>
+              </div>
+              <button type="button" className="small" onClick={openEditPkg}>✏️ Виправити кількість (тимчасово)</button>
+            </>
+          )}
+          {pkg.sessionsLeft > 0 && (
             <div className="inline-form" style={{ marginTop: 8 }}>
-              <span className="muted">Проведено, ще не скасовано: {usedCount}</span>
+              <span className="muted">Скасувати заняття:</span>
               <input
-                type="number" min={1} max={usedCount} style={{ width: 70 }}
+                type="number" min={1} max={pkg.sessionsLeft} style={{ width: 70 }}
                 value={cancelCount} onChange={(e) => setCancelCount(e.target.value)}
               />
               <button
                 type="button" className="small"
-                disabled={cancelN < 1 || cancelN > usedCount}
+                disabled={cancelN < 1 || cancelN > pkg.sessionsLeft}
                 onClick={() => cancelSessions(cancelN)}
-              >Скасувати проведення</button>
+              >Скасувати</button>
               <ArmedButton
-                label="Скасувати всі проведені"
-                confirmLabel={`Скасувати всі ${usedCount} проведені тренування?`}
-                onConfirm={() => cancelSessions(usedCount)}
+                label="Скасувати весь пакет"
+                confirmLabel={`Скасувати всі ${pkg.sessionsLeft} занять?`}
+                onConfirm={() => cancelSessions(pkg.sessionsLeft)}
               />
             </div>
           )}

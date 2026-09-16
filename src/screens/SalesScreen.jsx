@@ -119,16 +119,17 @@ export default function SalesScreen() {
   };
 
   // Оплату за пакет тренера (trainerId+sessions) можна скасувати лише поки
-  // всі оплачені нею заняття ще непроведені (сидять у sessionsLeft клієнта) —
-  // canCancelTrainerPayment нижче дублює цю ж перевірку для кнопки. Якщо
-  // частина вже проведена, спершу тренер має сам скасувати проведення в
-  // картці клієнта (subscriptions.js: cancelTrainerSessions) — касир більше
-  // не може «протягнути» скасування оплати повз тренера.
+  // на рахунку клієнта досить нескасованих занять, щоб покрити цю покупку
+  // (canCancelTrainerPayment нижче дублює цю ж перевірку для кнопки) — заняття
+  // зараховуються тренеру одразу при продажу, тож debitTrainerPackage заодно
+  // анулює відповідну кількість у trainerSessions, щоб зарплата не рахувала
+  // скасовану покупку. Якщо частину вже скасував сам тренер (картка клієнта
+  // чи картка тренера) — на рахунку може вже не вистачати, і кнопка ховається.
   const cancelPayment = async (p, reason) => {
     if (p.trainerId && p.sessions) {
       const client = await get(STORES.clients, p.clientId);
       if (!client) return;
-      await debitTrainerPackage(client, p.sessions);
+      await debitTrainerPackage(client, p.sessions, p.trainerId);
     }
     await put(STORES.payments, await reversalPayment(p, 'скасування · ' + reason));
     setConfirmingId(null);
@@ -137,11 +138,12 @@ export default function SalesScreen() {
 
   // Відновлення оплати: ще один компенсуючий запис, що повертає суму назад —
   // сам запис скасування (розділ 2: історичні записи не редагуються) не чіпається.
-  // Куплені заняття повертаються в пакет клієнта симетрично до cancelPayment.
+  // Куплені заняття повертаються в пакет клієнта і знову зараховуються
+  // тренеру, симетрично до cancelPayment.
   const restorePayment = async (p) => {
     if (p.trainerId && p.sessions) {
       const client = await get(STORES.clients, p.clientId);
-      if (client) await creditTrainerPackage(client, p.sessions);
+      if (client) await creditTrainerPackage(client, p.sessions, p.trainerId);
     }
     await put(STORES.payments, await reversalPayment(p, 'відновлення'));
     load();
@@ -153,7 +155,7 @@ export default function SalesScreen() {
   const reversedIds = new Set(payments.map((p) => p.reversalOf).filter(Boolean));
 
   // Кнопка «Скасувати оплату» для пакета тренера доступна лише поки на
-  // рахунку клієнта досить непроведених занять, щоб покрити цю покупку —
+  // рахунку клієнта досить нескасованих занять, щоб покрити цю покупку —
   // інакше показуємо підказку замість кнопки (див. коментар над cancelPayment).
   const canCancelTrainerPayment = (p) => {
     if (!p.trainerId || !p.sessions) return true;
@@ -202,8 +204,8 @@ export default function SalesScreen() {
                       Скасувати оплату
                     </button>
                   ) : (
-                    <span className="muted" title="Спершу тренер має скасувати проведення відповідної кількості вже відмічених тренувань у картці клієнта (розділ «Тренер») — щойно вони повернуться на рахунок клієнта як непроведені, оплату можна буде скасувати.">
-                      Не можна скасувати: частина занять уже проведена
+                    <span className="muted" title="На рахунку клієнта вже не вистачає нескасованих занять цього тренера, щоб покрити цю покупку — частину, вочевидь, уже скасовано окремо (картка клієнта чи картка тренера).">
+                      Не можна скасувати: бракує нескасованих занять на рахунку
                     </span>
                   )
                 )}
