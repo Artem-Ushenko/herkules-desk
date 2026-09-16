@@ -1,7 +1,8 @@
 // Звіт закриття зміни в Telegram через Apps Script-проксі — той самий скрипт,
 // що вже приймає звіти від сестринського проєкту (Геркулес Шоп, mini_shop_POS/
 // gerkules-snapshot-proxy.gs): doPost перевіряє token і, якщо в тілі є report,
-// пересилає його в Telegram (BOT_TOKEN/CHAT_ID — налаштування самого проксі).
+// пересилає його особисто двом підписаним людям у Telegram (BOT_TOKEN/
+// ALLOWED_USER_IDS — налаштування самого проксі).
 // Клуб шле лише текст звіту, без снапшота бази — локальний бекап (backup.js)
 // уже покриває це окремо.
 //
@@ -89,6 +90,12 @@ async function postReport(reportText) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || 'проксі відхилив запит');
+    // Проксі завжди повертає ok:true, навіть якщо саму доставку в Telegram
+    // не вдалося виконати (бот не налаштований, комусь із ALLOWED_USER_IDS
+    // не доставлено тощо) —
+    // статус лежить окремо в data.telegram. Без цієї перевірки невдала
+    // доставка виглядає як успіх: звіт не йде в черзю на повтор.
+    if (data.telegram && data.telegram !== 'sent') throw new Error(`Telegram: ${data.telegram}`);
     return data;
   } finally {
     clearTimeout(timer);
