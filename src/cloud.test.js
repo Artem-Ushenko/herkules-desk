@@ -62,6 +62,13 @@ describe('formatShiftCloseReport', () => {
     expect(text).toContain('↩️ Виправлення оплат з минулих змін: 1 на суму -800');
   });
 
+  it('виправлений звіт закритої зміни — позначка з датою зміни', () => {
+    expect(formatShiftCloseReport(closedShift)).not.toContain('Виправлений');
+    const text = formatShiftCloseReport({ ...closedShift, editedAt: closedAt + 86400000 });
+    expect(text).toContain('✏️ <b>Виправлений звіт</b> зміни від 12.08.2026 — змінено спосіб оплати');
+    expect(text.startsWith('🏋️ <b>ГЕРКУЛЕС КЛУБ</b>\n✏️')).toBe(true);
+  });
+
   it('без тренувань (і в старих записах змін) — рядка немає', () => {
     expect(formatShiftCloseReport(closedShift)).not.toContain('Персональні тренування');
     expect(formatShiftCloseReport({ ...closedShift, trainerSessions: [] })).not.toContain('Персональні тренування');

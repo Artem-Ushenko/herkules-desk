@@ -26,6 +26,10 @@ function fmtTime(ts) {
   return new Date(ts).toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
 }
 
+function fmtDate(ts) {
+  return new Date(ts).toLocaleDateString('uk-UA', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+
 function money(n) {
   return `${Math.round(Number(n) || 0).toLocaleString('uk-UA')} ₴`;
 }
@@ -45,6 +49,9 @@ export function formatShiftCloseReport(shift) {
   const bySystem = shift.closedBy === 'system';
   const lines = [
     `🏋️ <b>${esc(CONFIG.CLUB_NAME.toUpperCase())}</b>`,
+    // Перерахунок закритої зміни (shifts.js: recalcClosedShift) — той самий
+    // звіт з позначкою, щоб не сплутати з закриттям сьогоднішньої зміни
+    ...(shift.editedAt ? [`✏️ <b>Виправлений звіт</b> зміни від ${fmtDate(shift.openedAt)} — змінено спосіб оплати`] : []),
     `${bySystem ? '🔴' : '✅'} Зміну закрито о ${fmtTime(shift.closedAt)}` +
       (bySystem ? ' <b>автоматично системою</b> (не закрили вручну)' : ''),
     `👤 ${esc(shift.staff)} · відкрито о ${fmtTime(shift.openedAt)}`,

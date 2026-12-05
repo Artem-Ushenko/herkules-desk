@@ -15,7 +15,7 @@
 // лишається null, як і в Шопі.
 
 import { CONFIG } from './config.js';
-import { STORES, getAll, getAllByIndex, put, getMeta, setMeta } from './db.js';
+import { STORES, get, getAll, getAllByIndex, put, getMeta, setMeta } from './db.js';
 import { trySendReport, formatShiftCloseReport } from './cloud.js';
 import { cancelledPaymentIds } from './utils.js';
 
@@ -59,13 +59,19 @@ export async function removeStaffName(name) {
 // у visits.js/subscriptions.js виставляє це поле в момент створення запису).
 // Експортується окремо від closeRecord, щоб екран закриття міг показати
 // попередній підсумок (і очікувану готівку) ще ДО фактичного закриття зміни.
-export async function summarize(shift) {
-  const [visits, shiftPayments, allPayments, trainers] = await Promise.all([
+// asOf (мс) — рахувати так, як було на цей момент: записи, створені пізніше
+// (напр. скасування цієї оплати вже в наступній зміні), не враховуються.
+// Потрібно для перерахунку вже закритої зміни (recalcClosedShift).
+export async function summarize(shift, { asOf = null } = {}) {
+  const [visits, rawShiftPayments, rawAllPayments, trainers] = await Promise.all([
     getAllByIndex(STORES.visits, 'shiftId', shift.id),
     getAllByIndex(STORES.payments, 'shiftId', shift.id),
     getAll(STORES.payments),
     getAll(STORES.trainers)
   ]);
+  const inTime = (p) => asOf === null || Date.parse(p.date) <= asOf;
+  const shiftPayments = rawShiftPayments.filter(inTime);
+  const allPayments = rawAllPayments.filter(inTime);
 
   // Продажі зміни: скасовані оплати цієї зміни не рахуються зовсім — ні сума,
   // ні кількість, ні компенсуючі записи до них (payments.js). Стан («скасовано
@@ -167,6 +173,26 @@ async function closeRecord(shift, closedBy, countedCash = null) {
   // о CLOSE_TIME і автозакриття забутої зміни при відкритті нової.
   trySendReport(formatShiftCloseReport(closed));
   return closed;
+}
+
+// Перерахунок уже закритої зміни після виправлення оплати в ній (зараз —
+// спосіб оплати, payments.js: changePaymentMethod). Стан рахується на момент
+// закриття (asOf), тож пізніші скасування не «переносяться» назад — вони вже
+// враховані як виправлення в тих змінах, де їх провели. Порахована готівка
+// (countedCash) лишається як є, перераховується лише очікувана — розбіжність
+// стає правдивою. Якщо суми не змінились — нічого не пише й не шле.
+// Повертає оновлений запис зміни або null.
+export async function recalcClosedShift(shiftId) {
+  const shift = shiftId ? await get(STORES.shifts, shiftId) : null;
+  if (!shift || !shift.closedAt) return null;
+  const stats = await summarize(shift, { asOf: shift.closedAt });
+  const updated = { ...shift, ...stats, expectedCash: expectedCashFor(shift, stats) };
+  const moneyKeys = ['cashTotal', 'cardTotal', 'correctionCash', 'correctionCard', 'expectedCash'];
+  if (moneyKeys.every((k) => (updated[k] ?? 0) === (shift[k] ?? 0))) return null;
+  updated.editedAt = Date.now();
+  await put(STORES.shifts, updated);
+  trySendReport(formatShiftCloseReport(updated));
+  return updated;
 }
 
 // Відкриває зміну. Якщо існує незакрита стара зміна (забули закрити) —

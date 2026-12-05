@@ -31,7 +31,7 @@ vi.mock('./db.js', () => {
 
 const { STORES, get, getAll, put, clear } = await import('./db.js');
 const { sellSubscription, addTrainer, sellTrainerPackage } = await import('./subscriptions.js');
-const { cancelPayment, restorePayment, subscriptionBelongsToPayment } = await import('./payments.js');
+const { cancelPayment, restorePayment, subscriptionBelongsToPayment, changePaymentMethod } = await import('./payments.js');
 const { openShift, closeCurrentShift, summarize, getCurrentShift, expectedCashFor } = await import('./shifts.js');
 const { cancelledPaymentIds } = await import('./utils.js');
 
@@ -313,3 +313,71 @@ describe('звіт зміни: виправлення оплат з минули
     expect(expectedCashFor(today, stats)).toBe(800);
   });
 });
+
+describe('зміна способу оплати в закритій зміні перераховує зміну', () => {
+  const later = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function freshShift(opening) {
+    if (await getCurrentShift()) await closeCurrentShift();
+    return (await openShift('Оксана', opening)).shift;
+  }
+
+  it('касир натиснув «готівка» замість «картка»: після виправлення каса зійшлася', async () => {
+    await clear(STORES.payments);
+    const shift = await freshShift(500);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    const closed = await closeCurrentShift('staff', 500); // у касі лише розмінна — клієнт платив карткою
+    expect(closed.expectedCash).toBe(1300);
+
+    const { payment, shift: fixed } = await changePaymentMethod(pay, 0, 800);
+    expect(payment.method).toBe('card');
+    expect(fixed.id).toBe(shift.id);
+    expect(fixed.cashTotal).toBe(0);
+    expect(fixed.cardTotal).toBe(800);
+    expect(fixed.expectedCash).toBe(500);
+    expect(fixed.countedCash).toBe(500);
+    expect(fixed.editedAt).toBeTypeOf('number');
+    expect((await get(STORES.shifts, shift.id)).expectedCash).toBe(500);
+  });
+
+  it('оплата відкритої зміни — зміна не перераховується (порахується при закритті)', async () => {
+    await clear(STORES.payments);
+    await freshShift(0);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    const { shift } = await changePaymentMethod(pay, 300, 500);
+    expect(shift).toBeNull();
+    const closed = await closeCurrentShift('staff', 300);
+    expect(closed.cashTotal).toBe(300);
+    expect(closed.cardTotal).toBe(500);
+  });
+
+  it('перерахунок на момент закриття: пізніше скасування не переноситься назад', async () => {
+    await clear(STORES.payments);
+    const yesterday = await freshShift(0);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    await closeCurrentShift('staff', 800);
+    await later(5);
+    await freshShift(1000);
+    await cancelPayment(pay, 'повернення'); // уже враховано як виправлення сьогодні
+
+    const { shift: fixed } = await changePaymentMethod(pay, 0, 800);
+    expect(fixed.id).toBe(yesterday.id);
+    expect(fixed.cashTotal).toBe(0);
+    expect(fixed.cardTotal).toBe(800); // учора оплата ще діяла
+    expect(fixed.paymentCount).toBe(1);
+  });
+
+  it('суми не змінились — нічого не перераховується', async () => {
+    await clear(STORES.payments);
+    await freshShift(0);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    await closeCurrentShift();
+    const { shift } = await changePaymentMethod(pay, 800, 0);
+    expect(shift).toBeNull();
+  });
+
+  it('сума готівки й картки має дорівнювати сумі оплати', async () => {
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    await expect(changePaymentMethod(pay, 100, 100)).rejects.toThrow(/дорівнювати 800/);
+  });
+});
+

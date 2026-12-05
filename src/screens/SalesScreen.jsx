@@ -4,11 +4,11 @@
 // на практиці касир іноді натискає не той варіант.
 
 import { useEffect, useState } from 'react';
-import { STORES, getAll, put, CANCEL_REASONS } from '../db.js';
+import { STORES, getAll, CANCEL_REASONS } from '../db.js';
 import { toISODate } from '../access.js';
 import { fmtMoney, fmtDateTime, downloadCSV, paymentSplit } from '../utils.js';
 import ArmedButton from '../components/ArmedButton.jsx';
-import { cancelPayment, restorePayment, subscriptionBelongsToPayment } from '../payments.js';
+import { cancelPayment, restorePayment, subscriptionBelongsToPayment, changePaymentMethod } from '../payments.js';
 
 function defaultFrom() {
   const now = new Date();
@@ -20,7 +20,6 @@ function defaultFrom() {
 // перемиканням одного з двох варіантів (payment може бути й розділеним).
 function MethodCell({ payment, onSaved }) {
   const target = Math.abs(payment.amount);
-  const sign = payment.amount < 0 ? -1 : 1;
   const cur = paymentSplit(payment);
   const [editing, setEditing] = useState(false);
   const [cashVal, setCashVal] = useState(String(cur.cash));
@@ -41,14 +40,13 @@ function MethodCell({ payment, onSaved }) {
       setErr(`Сума має дорівнювати ${fmtMoney(target)}`);
       return;
     }
-    await put(STORES.payments, {
-      ...payment,
-      method: c > 0 && k > 0 ? 'split' : (k > 0 ? 'card' : 'cash'),
-      cashAmount: sign * c,
-      cardAmount: sign * k
-    });
-    setEditing(false);
-    onSaved();
+    try {
+      const { shift } = await changePaymentMethod(payment, c, k);
+      setEditing(false);
+      onSaved(shift);
+    } catch (e) {
+      setErr(e.message);
+    }
   };
 
   if (!editing) {
@@ -118,6 +116,19 @@ export default function SalesScreen() {
     load();
   };
 
+  // Спосіб оплати в уже закритій зміні — зміну перераховано (payments.js:
+  // changePaymentMethod), і в Telegram пішов виправлений звіт.
+  const onMethodSaved = (shift) => {
+    setNotice(shift ? {
+      kind: 'warn',
+      text: `Зміну ${shift.staff} від ${fmtDateTime(shift.openedAt)} перераховано: готівка ${fmtMoney(shift.cashTotal)}, картка ${fmtMoney(shift.cardTotal)}` +
+        (shift.countedCash != null
+          ? (shift.countedCash === shift.expectedCash ? ' — каса тепер зійшлася ✓' : `, розбіжність готівки ${fmtMoney(shift.countedCash - shift.expectedCash)}`)
+          : '') + '. Виправлений звіт відправляється в Telegram.'
+    } : null);
+    load();
+  };
+
   // Платежі, які вже компенсовані (скасовані або відновлені) якимось іншим
   // записом — рахується по ВСІХ платежах, а не лише у видимому періоді, щоб
   // компенсацію не можна було «загубити» зміною фільтра дат і скасувати двічі.
@@ -162,7 +173,7 @@ export default function SalesScreen() {
               <td><a href={'#clients/' + p.clientId}>{names.get(p.clientId) || p.clientId}</a></td>
               <td>{p.item}{p.note ? ` (${p.note})` : ''}</td>
               <td className={p.amount < 0 ? 'status-deny' : ''}>{fmtMoney(p.amount)}</td>
-              <td><MethodCell payment={p} onSaved={load} /></td>
+              <td><MethodCell payment={p} onSaved={onMethodSaved} /></td>
               <td>
                 {p.amount > 0 && !reversedIds.has(p.id) && confirmingId !== p.id && (
                   canCancelTrainerPayment(p) ? (

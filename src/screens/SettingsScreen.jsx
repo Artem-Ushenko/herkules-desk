@@ -274,7 +274,10 @@ function ShiftBox() {
                 <td className={s.countedCash != null && s.countedCash !== s.expectedCash ? 'status-deny' : ''}>
                   {s.countedCash == null ? '—' : (s.countedCash === s.expectedCash ? '✓' : fmtMoney(s.countedCash - s.expectedCash))}
                 </td>
-                <td>{s.closedBy === 'system' ? 'авто' : ''}</td>
+                <td>
+                  {s.closedBy === 'system' ? 'авто' : ''}
+                  {s.editedAt && <span className="muted" title={'Перераховано ' + fmtDateTime(s.editedAt) + ' після зміни способу оплати'}>{s.closedBy === 'system' ? ' · ' : ''}випр.</span>}
+                </td>
               </tr>
             ))}
           </tbody>

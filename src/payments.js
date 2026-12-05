@@ -13,7 +13,7 @@
 //   відновлення оплати повернуло його в тому ж стані.
 
 import { STORES, get, getAll, put } from './db.js';
-import { currentShiftId } from './shifts.js';
+import { currentShiftId, recalcClosedShift } from './shifts.js';
 import { debitTrainerPackage, creditTrainerPackage } from './subscriptions.js';
 import { paymentSplit } from './utils.js';
 
@@ -32,6 +32,31 @@ export function subscriptionBelongsToPayment(client, payment, allPayments) {
     .filter((p) => p.clientId === client.id && p.tariffId && p.amount > 0 && !reversed.has(p.id))
     .sort((a, b) => b.date.localeCompare(a.date))[0];
   return latest?.id === payment.id;
+}
+
+// Виправлення способу оплати (касир натиснув не той варіант): єдина правка
+// історичного запису, яку дозволено. Сума не змінюється — лише розподіл
+// готівка/картка; знак береться з самої оплати (скасування — від'ємні).
+// Якщо оплата належить уже закритій зміні — зміна перераховується, і в
+// Telegram іде виправлений звіт (shifts.js: recalcClosedShift).
+// Повертає { payment, shift } — shift не null, якщо закриту зміну перераховано.
+export async function changePaymentMethod(p, cashAmount, cardAmount) {
+  const target = Math.abs(p.amount);
+  const sign = p.amount < 0 ? -1 : 1;
+  const cash = Math.round(Number(cashAmount) || 0);
+  const card = Math.round(Number(cardAmount) || 0);
+  if (cash < 0 || card < 0 || cash + card !== target) {
+    throw new Error(`Сума готівки й картки має дорівнювати ${target} ₴`);
+  }
+  const payment = {
+    ...p,
+    method: cash > 0 && card > 0 ? 'split' : (card > 0 ? 'card' : 'cash'),
+    cashAmount: sign * cash,
+    cardAmount: sign * card
+  };
+  await put(STORES.payments, payment);
+  const shift = await recalcClosedShift(p.shiftId);
+  return { payment, shift };
 }
 
 // Компенсуючий запис переносить розбивку готівка/картка з протилежним знаком —
