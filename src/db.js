@@ -117,6 +117,46 @@ export async function clear(store) {
   return db.clear(store);
 }
 
+// ── Транзакції ──
+// Кілька записів у різні сховища, що мають статись разом або не статись
+// зовсім (продаж = абонемент + оплата, скасування = заняття + оплата,
+// відновлення з бекапу тощо). fn отримує api з тими ж функціями, що й вище
+// (get/getAll/getAllByIndex/put/remove/clear + getMeta/setMeta), але всі
+// вони йдуть в одній транзакції IndexedDB: помилка будь-де всередині fn —
+// і жодна зміна не потрапляє в базу.
+// ВАЖЛИВО: усередині fn чекати (await) лише виклики цього api — будь-який
+// інший await (fetch, інша транзакція, currentShiftId()) змусить IndexedDB
+// закрити транзакцію достроково. Усе потрібне читати ДО withTransaction.
+export async function withTransaction(storeNames, fn) {
+  const db = await openDB();
+  const tx = db.transaction(storeNames, 'readwrite');
+  // Помилка транзакції повернеться з fn/нижче — тут лише щоб не було
+  // «unhandled rejection», якщо до await tx.done справа не дійде
+  tx.done.catch(() => {});
+  const api = {
+    get: (store, id) => tx.objectStore(store).get(id),
+    getAll: (store) => tx.objectStore(store).getAll(),
+    getAllByIndex: (store, indexName, value) => tx.objectStore(store).index(indexName).getAll(value),
+    put: (store, record) => tx.objectStore(store).put(record),
+    remove: (store, id) => tx.objectStore(store).delete(id),
+    clear: (store) => tx.objectStore(store).clear(),
+    getMeta: async (key, fallback = null) => {
+      const rec = await tx.objectStore(STORES.meta).get(key);
+      return rec ? rec.value : fallback;
+    },
+    setMeta: (key, value) => tx.objectStore(STORES.meta).put({ key, value })
+  };
+  let result;
+  try {
+    result = await fn(api);
+  } catch (err) {
+    try { tx.abort(); } catch { /* транзакцію вже завершено помилкою */ }
+    throw err;
+  }
+  await tx.done;
+  return result;
+}
+
 // ── Службове ──
 
 export async function getMeta(key, fallback = null) {
@@ -142,20 +182,59 @@ export async function nextCardId(prefix) {
 // перебираємо весь короткий лог. Штрихкод/QR на картці друкуються з
 // client.id щоразу наново (ClientsScreen.printCard), тож повторний друк
 // після перенумерації не потрібен окремо готувати.
-export async function renameClientCard(oldId, newId) {
-  const client = await get(STORES.clients, oldId);
-  if (!client) throw new Error(`Картка ${oldId} не знайдена`);
-  if (await get(STORES.clients, newId)) throw new Error(`Картка ${newId} вже зайнята`);
-  await put(STORES.clients, { ...client, id: newId });
-  const [visits, payments, sessions] = await Promise.all([
-    getAllByIndex(STORES.visits, 'clientId', oldId),
-    getAllByIndex(STORES.payments, 'clientId', oldId),
-    getAll(STORES.trainerSessions)
-  ]);
-  for (const v of visits) await put(STORES.visits, { ...v, clientId: newId });
-  for (const p of payments) await put(STORES.payments, { ...p, clientId: newId });
-  for (const s of sessions.filter((s) => s.clientId === oldId)) await put(STORES.trainerSessions, { ...s, clientId: newId });
-  await remove(STORES.clients, oldId);
+// Одна транзакція: або картку перенесено разом з усією історією, або нічого
+// (інакше збій посередині лишав клієнта під двома номерами з розірваною
+// історією). updated — необов'язково: новий вміст картки (форма редагування
+// змінила й інші поля) — пишеться в тій самій транзакції.
+export async function renameClientCard(oldId, newId, updated = null) {
+  return withTransaction([STORES.clients, STORES.visits, STORES.payments, STORES.trainerSessions], async (t) => {
+    const client = await t.get(STORES.clients, oldId);
+    if (!client) throw new Error(`Картка ${oldId} не знайдена`);
+    if (await t.get(STORES.clients, newId)) throw new Error(`Картка ${newId} вже зайнята`);
+    const [visits, payments, sessions] = await Promise.all([
+      t.getAllByIndex(STORES.visits, 'clientId', oldId),
+      t.getAllByIndex(STORES.payments, 'clientId', oldId),
+      t.getAll(STORES.trainerSessions)
+    ]);
+    const record = { ...(updated || client), id: newId };
+    await t.put(STORES.clients, record);
+    for (const v of visits) await t.put(STORES.visits, { ...v, clientId: newId });
+    for (const p of payments) await t.put(STORES.payments, { ...p, clientId: newId });
+    for (const s of sessions.filter((s) => s.clientId === oldId)) await t.put(STORES.trainerSessions, { ...s, clientId: newId });
+    await t.remove(STORES.clients, oldId);
+    return record;
+  });
+}
+
+// Новий клієнт з карткою, відсканованою на стійці (DeskScreen: UnknownCardForm).
+// Якщо номер у форматі авто-номера (HC####) — лічильник піднімається в тій
+// самій транзакції: інакше збій між записами давав би nextCardId() цей самий
+// номер і тихий перезапис клієнта (див. herkules-cardid-collision-bug).
+export async function createClientWithCard(client, prefix) {
+  return withTransaction([STORES.clients, STORES.meta], async (t) => {
+    if (await t.get(STORES.clients, client.id)) throw new Error(`Картка ${client.id} вже зайнята`);
+    await t.put(STORES.clients, client);
+    const m = new RegExp(`^${prefix}(\\d+)$`).exec(client.id);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > (await t.getMeta('cardCounter', 0))) await t.setMeta('cardCounter', n);
+    }
+    return client;
+  });
+}
+
+// Повне видалення клієнта з історією (розділ 8, персональні дані) — одна
+// транзакція, щоб не лишилось «осиротілих» візитів/оплат без клієнта.
+export async function deleteClientWithHistory(id) {
+  return withTransaction([STORES.clients, STORES.visits, STORES.payments], async (t) => {
+    const [visits, payments] = await Promise.all([
+      t.getAllByIndex(STORES.visits, 'clientId', id),
+      t.getAllByIndex(STORES.payments, 'clientId', id)
+    ]);
+    for (const v of visits) await t.remove(STORES.visits, v.id);
+    for (const p of payments) await t.remove(STORES.payments, p.id);
+    await t.remove(STORES.clients, id);
+  });
 }
 
 // Повний знімок бази для бекапу (розділ 6)
@@ -180,20 +259,24 @@ export async function exportSnapshot() {
 }
 
 // Заміна бази вмістом знімка (відновлення з бекапу)
+// Одна транзакція: зіпсований чи неповний файл (запис без id, обірваний
+// масив) не лишає базу наполовину очищеною — якщо щось не записалось,
+// поточна база лишається як була.
 export async function importSnapshot(snap) {
   if (snap.format !== 'herkules-backup') throw new Error('Це не файл бекапу Геркулеса');
-  for (const store of [STORES.clients, STORES.visits, STORES.payments, STORES.tariffs, STORES.shifts, STORES.trainers, STORES.trainerSessions]) {
-    await clear(store);
-  }
-  for (const c of snap.clients) await put(STORES.clients, c);
-  for (const v of snap.visits) await put(STORES.visits, v);
-  for (const p of snap.payments) await put(STORES.payments, p);
-  for (const t of snap.tariffs) await put(STORES.tariffs, t);
-  // v1-бекапи (до появи чергувань) не мають shifts/staffList, v2 — trainers/trainerSessions;
-  // старіші файли приймаються як порожні
-  for (const s of snap.shifts || []) await put(STORES.shifts, s);
-  for (const t of snap.trainers || []) await put(STORES.trainers, t);
-  for (const l of snap.trainerSessions || []) await put(STORES.trainerSessions, l);
-  await setMeta('cardCounter', snap.cardCounter || 0);
-  await setMeta('staffList', snap.staffList || []);
+  const stores = [STORES.clients, STORES.visits, STORES.payments, STORES.tariffs, STORES.shifts, STORES.trainers, STORES.trainerSessions];
+  await withTransaction([...stores, STORES.meta], async (t) => {
+    for (const store of stores) await t.clear(store);
+    for (const c of snap.clients) await t.put(STORES.clients, c);
+    for (const v of snap.visits) await t.put(STORES.visits, v);
+    for (const p of snap.payments) await t.put(STORES.payments, p);
+    for (const tr of snap.tariffs) await t.put(STORES.tariffs, tr);
+    // v1-бекапи (до появи чергувань) не мають shifts/staffList, v2 — trainers/trainerSessions;
+    // старіші файли приймаються як порожні
+    for (const s of snap.shifts || []) await t.put(STORES.shifts, s);
+    for (const tr of snap.trainers || []) await t.put(STORES.trainers, tr);
+    for (const l of snap.trainerSessions || []) await t.put(STORES.trainerSessions, l);
+    await t.setMeta('cardCounter', snap.cardCounter || 0);
+    await t.setMeta('staffList', snap.staffList || []);
+  });
 }

@@ -5,29 +5,12 @@
 // - ланцюжок оплата → скасування → відновлення → скасування… будь-якої
 //   довжини рахується правильно (раніше третій крок «воскрешав» оплату у звіті).
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 
-vi.mock('./db.js', () => {
-  const stores = {};
-  const ensure = (name) => (stores[name] ??= new Map());
-  const STORES = {
-    clients: 'clients', visits: 'visits', payments: 'payments', tariffs: 'tariffs',
-    shifts: 'shifts', meta: 'meta', trainers: 'trainers', trainerSessions: 'trainerSessions'
-  };
-  return {
-    STORES,
-    CANCEL_REASONS: ['помилка', 'повернення', 'виправлення'],
-    get: async (store, id) => ensure(store).get(id) ?? null,
-    getAll: async (store) => Array.from(ensure(store).values()),
-    getAllByIndex: async (store, indexName, value) =>
-      Array.from(ensure(store).values()).filter((r) => r[indexName] === value),
-    put: async (store, record) => { ensure(store).set(record.id ?? record.key, record); return record; },
-    remove: async (store, id) => { ensure(store).delete(id); },
-    clear: async (store) => { ensure(store).clear(); },
-    getMeta: async (key, fallback = null) => (ensure('meta').has(key) ? ensure('meta').get(key).value : fallback),
-    setMeta: async (key, value) => { ensure('meta').set(key, { key, value }); }
-  };
-});
+// Справжній db.js поверх fake-indexeddb (повна реалізація IndexedDB для
+// тестів): транзакції (db.js: withTransaction) працюють і відкочуються так
+// само, як у браузері.
+import 'fake-indexeddb/auto';
 
 const { STORES, get, getAll, put, clear } = await import('./db.js');
 const { sellSubscription, addTrainer, sellTrainerPackage } = await import('./subscriptions.js');

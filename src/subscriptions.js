@@ -1,7 +1,7 @@
 // Продаж і заморозка абонементів (правила 3.4).
 
 import { CONFIG } from './config.js';
-import { STORES, put, getAll, getMeta, setMeta } from './db.js';
+import { STORES, put, getAll, getMeta, setMeta, withTransaction } from './db.js';
 import { toISODate, daysUntilExpiry, EXPIRY_REMINDER_DAYS } from './access.js';
 import { currentShiftId } from './shifts.js';
 
@@ -39,7 +39,8 @@ export async function sellSubscription(client, tariff, { startDate, method, cash
   }
 
   const paymentId = crypto.randomUUID();
-  client.subscription = {
+  const shiftId = await currentShiftId(); // до транзакції — див. db.js: withTransaction
+  const subscription = {
     tariffId: tariff.id,
     title: tariff.title,
     startDate,
@@ -51,7 +52,6 @@ export async function sellSubscription(client, tariff, { startDate, method, cash
     // cancelPayment) анулює абонемент, а скасування старішої — ні.
     paymentId
   };
-  await put(STORES.clients, client);
   const payment = {
     id: paymentId,
     clientId: client.id,
@@ -65,9 +65,15 @@ export async function sellSubscription(client, tariff, { startDate, method, cash
     item: tariff.title,
     tariffId: tariff.id,
     note,
-    shiftId: await currentShiftId() // для звіту чергування (shifts.js) — не блокує продаж, якщо зміни нема
+    shiftId // для звіту чергування (shifts.js) — не блокує продаж, якщо зміни нема
   };
-  await put(STORES.payments, payment);
+  // Абонемент і оплата — разом або ніяк (інакше збій між записами давав
+  // абонемент без оплати)
+  await withTransaction([STORES.clients, STORES.payments], async (t) => {
+    await t.put(STORES.clients, { ...client, subscription });
+    await t.put(STORES.payments, payment);
+  });
+  client.subscription = subscription;
   return payment;
 }
 
@@ -228,15 +234,18 @@ export async function cancelTrainerSessions(client, count, trainerId) {
   const n = Math.round(Number(count));
   if (!n || n < 1) throw new Error('Вкажіть кількість тренувань (мінімум 1)');
   if (n > pkg.sessionsLeft) throw new Error('Недостатньо занять на рахунку клієнта');
-  const log = await getAll(STORES.trainerSessions);
-  const active = log
-    .filter((l) => l.trainerId === tId && l.clientId === client.id && !l.cancelledAt)
-    .sort((a, b) => b.date.localeCompare(a.date));
-  if (n > active.length) throw new Error(`Зараховано лише ${active.length} тренувань з цим тренером, які ще не скасовано`);
-  const toCancel = active.slice(0, n);
-  for (const l of toCancel) await put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
-  client.trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal - n, sessionsLeft: pkg.sessionsLeft - n };
-  await put(STORES.clients, client);
+  const trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal - n, sessionsLeft: pkg.sessionsLeft - n };
+  // Лог зарплати і рахунок клієнта — в одній транзакції
+  await withTransaction([STORES.clients, STORES.trainerSessions], async (t) => {
+    const log = await t.getAll(STORES.trainerSessions);
+    const active = log
+      .filter((l) => l.trainerId === tId && l.clientId === client.id && !l.cancelledAt)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    if (n > active.length) throw new Error(`Зараховано лише ${active.length} тренувань з цим тренером, які ще не скасовано`);
+    for (const l of active.slice(0, n)) await t.put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
+    await t.put(STORES.clients, { ...client, trainerPackage });
+  });
+  client.trainerPackage = trainerPackage;
   return n;
 }
 
@@ -247,33 +256,40 @@ export async function cancelTrainerSessions(client, count, trainerId) {
 // записів у trainerSessions, щоб зарплата тренера не рахувала скасовану
 // покупку; якщо записів менше (старий пакет, куплений ще до автоматичного
 // зарахування) — не заважає скасувати сам платіж.
-export async function debitTrainerPackage(client, sessions, trainerId) {
+// t — транзакція виклику (payments.js: cancelPayment пише ще й оплату в
+// тій самій транзакції); без t — власна транзакція.
+export async function debitTrainerPackage(client, sessions, trainerId, t) {
+  if (!t) return withTransaction([STORES.clients, STORES.trainerSessions], (tt) => debitTrainerPackage(client, sessions, trainerId, tt));
   const pkg = client.trainerPackage;
   if (!pkg || pkg.sessionsLeft < sessions) throw new Error('Недостатньо занять на рахунку клієнта для скасування');
   if (trainerId) {
-    const log = await getAll(STORES.trainerSessions);
+    const log = await t.getAll(STORES.trainerSessions);
     const active = log
       .filter((l) => l.trainerId === trainerId && l.clientId === client.id && !l.cancelledAt)
       .sort((a, b) => b.date.localeCompare(a.date));
-    for (const l of active.slice(0, sessions)) await put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
+    for (const l of active.slice(0, sessions)) await t.put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
   }
   client.trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal - sessions, sessionsLeft: pkg.sessionsLeft - sessions };
-  await put(STORES.clients, client);
+  await t.put(STORES.clients, client);
 }
 
 // Відновлення раніше скасованої оплати (SalesScreen: restorePayment) —
 // повертає ту саму кількість занять назад у пакет і знову зараховує їх
 // тренеру (нові записи в trainerSessions — старі, скасовані, лишаються
 // в лозі як слід, симетрично до sellTrainerPackage).
-export async function creditTrainerPackage(client, sessions, trainerId) {
+// t — як у debitTrainerPackage (payments.js: restorePayment).
+export async function creditTrainerPackage(client, sessions, trainerId, t) {
+  if (!t) {
+    return withTransaction([STORES.clients, STORES.trainerSessions, STORES.trainers], (tt) => creditTrainerPackage(client, sessions, trainerId, tt));
+  }
   const pkg = client.trainerPackage || {
     sessionsTotal: 0, sessionsLeft: 0, pricePerSession: 0, trainerId: null, trainerName: null, purchasedAt: new Date().toISOString()
   };
   client.trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal + sessions, sessionsLeft: pkg.sessionsLeft + sessions };
-  await put(STORES.clients, client);
+  await t.put(STORES.clients, client);
   if (trainerId) {
-    const trainer = await requireTrainer(trainerId).catch(() => null);
-    await logTrainerSessions({ trainerId, trainerName: trainer?.name || null, clientId: client.id, clientName: client.name, count: sessions });
+    const trainer = await t.get(STORES.trainers, trainerId);
+    await logTrainerSessions(t, { trainerId, trainerName: trainer?.name || null, clientId: client.id, clientName: client.name, count: sessions });
   }
 }
 
@@ -297,10 +313,10 @@ export async function editTrainerPackage(client, { sessionsTotal, sessionsLeft }
 // (sellTrainerPackage) та при відновленні скасованої оплати
 // (creditTrainerPackage) — в обох випадках заняття вважається зарахованим
 // одразу після опрацювання платежу, без окремого підтвердження проведення.
-async function logTrainerSessions({ trainerId, trainerName, clientId, clientName, count }) {
+async function logTrainerSessions(t, { trainerId, trainerName, clientId, clientName, count }) {
   const now = new Date().toISOString();
   for (let i = 0; i < count; i++) {
-    await put(STORES.trainerSessions, {
+    await t.put(STORES.trainerSessions, {
       id: crypto.randomUUID(), trainerId, trainerName, clientId, clientName, date: now
     });
   }
@@ -337,7 +353,8 @@ export async function sellTrainerPackage(client, { sessions, pricePerSession, tr
   }
 
   const existing = client.trainerPackage;
-  client.trainerPackage = {
+  const shiftId = await currentShiftId(); // до транзакції — див. db.js: withTransaction
+  const trainerPackage = {
     sessionsTotal: (existing?.sessionsTotal || 0) + count,
     sessionsLeft: (existing?.sessionsLeft || 0) + count,
     pricePerSession: perSession,
@@ -345,7 +362,6 @@ export async function sellTrainerPackage(client, { sessions, pricePerSession, tr
     trainerName: trainer.name,
     purchasedAt: new Date().toISOString()
   };
-  await put(STORES.clients, client);
 
   const payment = {
     id: crypto.randomUUID(),
@@ -363,10 +379,15 @@ export async function sellTrainerPackage(client, { sessions, pricePerSession, tr
     trainerId: trainer.id,
     sessions: count,
     note,
-    shiftId: await currentShiftId()
+    shiftId
   };
-  await put(STORES.payments, payment);
-  await logTrainerSessions({ trainerId: trainer.id, trainerName: trainer.name, clientId: client.id, clientName: client.name, count });
+  // Пакет клієнта, оплата й зарахування тренеру — разом або ніяк
+  await withTransaction([STORES.clients, STORES.payments, STORES.trainerSessions], async (t) => {
+    await t.put(STORES.clients, { ...client, trainerPackage });
+    await t.put(STORES.payments, payment);
+    await logTrainerSessions(t, { trainerId: trainer.id, trainerName: trainer.name, clientId: client.id, clientName: client.name, count });
+  });
+  client.trainerPackage = trainerPackage;
   return payment;
 }
 

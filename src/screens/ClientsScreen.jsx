@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { CONFIG } from '../config.js';
-import { STORES, get, getAll, getAllByIndex, put, remove, nextCardId, renameClientCard } from '../db.js';
+import { STORES, get, getAll, getAllByIndex, put, nextCardId, renameClientCard, deleteClientWithHistory } from '../db.js';
 import { evaluateAccess, formatDate, toISODate } from '../access.js';
 import { listOpenVisits } from '../visits.js';
 import {
@@ -629,9 +629,7 @@ function ClientCard({ id }) {
           label="Видалити назавжди"
           confirmLabel="⚠ Видалити клієнта і ВСЮ історію? Це незворотно"
           onConfirm={async () => {
-            for (const v of visits) await remove(STORES.visits, v.id);
-            for (const p of payments) await remove(STORES.payments, p.id);
-            await remove(STORES.clients, id);
+            await deleteClientWithHistory(id);
             location.hash = '#clients';
           }}
         />
@@ -688,14 +686,16 @@ function ClientForm({ client, presetId = '', onDone, onBack }) {
       createdAt: c.createdAt || new Date().toISOString()
     };
     if (!isNew && finalId !== c.id) {
+      // Новий номер, перенесення історії й інші зміни форми — однією транзакцією
       try {
-        await renameClientCard(c.id, finalId);
+        await renameClientCard(c.id, finalId, updated);
       } catch (err) {
         setError(err.message);
         return;
       }
+    } else {
+      await put(STORES.clients, updated);
     }
-    await put(STORES.clients, updated);
     onDone(updated);
   };
 

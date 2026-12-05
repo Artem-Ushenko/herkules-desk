@@ -2,7 +2,7 @@
 // Візит списується на вході (правило 3.2) — люди йдуть не відмічаючись.
 
 import { CONFIG } from './config.js';
-import { STORES, get, put, remove, getAllByIndex } from './db.js';
+import { STORES, get, put, getAllByIndex, withTransaction } from './db.js';
 import { currentShiftId } from './shifts.js';
 
 export function listOpenVisits() {
@@ -19,6 +19,7 @@ function hasCountedVisits(client) {
 }
 
 export async function checkIn(client) {
+  const shiftId = await currentShiftId(); // до транзакції — див. db.js: withTransaction
   const visit = {
     id: crypto.randomUUID(),
     clientId: client.id,
@@ -28,13 +29,17 @@ export async function checkIn(client) {
     autoClosed: false,
     subscriptionTitle: client.subscription ? client.subscription.title : '',
     clientType: client.type,
-    shiftId: await currentShiftId() // для звіту чергування (shifts.js) — не блокує вхід, якщо зміни нема
+    shiftId // для звіту чергування (shifts.js) — не блокує вхід, якщо зміни нема
   };
-  await put(STORES.visits, visit);
-  if (hasCountedVisits(client)) {
-    client.subscription.visitsLeft -= 1;
-    await put(STORES.clients, client);
-  }
+  // Візит і списання з балансу — разом або ніяк
+  const counted = hasCountedVisits(client);
+  await withTransaction([STORES.visits, STORES.clients], async (t) => {
+    await t.put(STORES.visits, visit);
+    if (counted) {
+      await t.put(STORES.clients, { ...client, subscription: { ...client.subscription, visitsLeft: client.subscription.visitsLeft - 1 } });
+    }
+  });
+  if (counted) client.subscription.visitsLeft -= 1;
   return visit;
 }
 
@@ -61,15 +66,19 @@ export async function cancelCheckIn(visit, { adminOverride = false } = {}) {
   if (!withinUndoWindow(visit) && !adminOverride) {
     throw new Error('Вікно скасування минуло — потрібен режим адміністратора');
   }
-  await remove(STORES.visits, visit.id);
-  const client = await get(STORES.clients, visit.clientId);
-  if (client && hasCountedVisits(client)) {
-    client.subscription.visitsLeft += 1;
-    await put(STORES.clients, client);
-  }
-  if (adminOverride) {
-    await logAdminAction('cancel-visit', { visitId: visit.id, clientId: visit.clientId, checkIn: visit.checkIn });
-  }
+  // Видалення візиту, повернення на баланс і запис у журнал адміністратора —
+  // в одній транзакції
+  await withTransaction([STORES.visits, STORES.clients, STORES.meta], async (t) => {
+    await t.remove(STORES.visits, visit.id);
+    const client = await t.get(STORES.clients, visit.clientId);
+    if (client && hasCountedVisits(client)) {
+      client.subscription.visitsLeft += 1;
+      await t.put(STORES.clients, client);
+    }
+    if (adminOverride) {
+      await logAdminAction('cancel-visit', { visitId: visit.id, clientId: visit.clientId, checkIn: visit.checkIn }, t);
+    }
+  });
 }
 
 // Повернення візиту: скасовує помилковий вихід (картку зі входу випадково
@@ -90,10 +99,11 @@ export async function reopenVisit(visit, { adminOverride = false } = {}) {
 }
 
 // Журнал дій адміністратора поза звичайним потоком (вимога 3.2)
-async function logAdminAction(action, details) {
-  const log = (await get(STORES.meta, 'adminLog'))?.value || [];
+// t — транзакція виклику, якщо запис у журнал має йти разом з самою дією
+async function logAdminAction(action, details, t = { get, put }) {
+  const log = (await t.get(STORES.meta, 'adminLog'))?.value || [];
   log.push({ at: new Date().toISOString(), action, details });
-  await put(STORES.meta, { key: 'adminLog', value: log });
+  await t.put(STORES.meta, { key: 'adminLog', value: log });
 }
 
 // Автозакриття о CLOSE_TIME (правило 3.5): «хто зараз у залі» має бути

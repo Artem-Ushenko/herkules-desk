@@ -12,7 +12,7 @@
 //   абонемента зберігається в записі скасування (revokedSubscription), щоб
 //   відновлення оплати повернуло його в тому ж стані.
 
-import { STORES, get, getAll, put } from './db.js';
+import { STORES, put, withTransaction } from './db.js';
 import { currentShiftId, recalcClosedShift } from './shifts.js';
 import { debitTrainerPackage, creditTrainerPackage } from './subscriptions.js';
 import { paymentSplit } from './utils.js';
@@ -61,7 +61,7 @@ export async function changePaymentMethod(p, cashAmount, cardAmount) {
 
 // Компенсуючий запис переносить розбивку готівка/картка з протилежним знаком —
 // інакше скасування розділеної оплати «губило» одну з частин при перерахунку.
-async function reversalRecord(p, note) {
+function reversalRecord(p, note, shiftId) {
   const { cash, card } = paymentSplit(p);
   return {
     id: crypto.randomUUID(),
@@ -77,35 +77,43 @@ async function reversalRecord(p, note) {
     sessions: p.sessions,
     note,
     reversalOf: p.id,
-    shiftId: await currentShiftId()
+    shiftId
   };
 }
 
-async function assertNotReversed(p) {
-  const all = await getAll(STORES.payments);
+async function assertNotReversed(t, p) {
+  const all = await t.getAll(STORES.payments);
   if (all.some((r) => r.reversalOf === p.id)) throw new Error('Цей запис уже скасовано або відновлено');
   return all;
 }
 
+// Запис скасування, списання занять тренера й анулювання абонемента — в одній
+// транзакції (db.js: withTransaction): якщо щось не вдалось, не змінюється нічого.
+// Перевірка «вже скасовано» — теж усередині, тож подвійне натискання не
+// створить двох скасувань.
+
 // p — чинна оплата (початкова або запис відновлення). Повертає запис скасування.
 export async function cancelPayment(p, reason) {
   if (!(p.amount > 0)) throw new Error('Скасувати можна лише оплату');
-  const all = await assertNotReversed(p);
-  const client = await get(STORES.clients, p.clientId);
+  const shiftId = await currentShiftId(); // до транзакції — див. db.js: withTransaction
+  return withTransaction([STORES.payments, STORES.clients, STORES.trainerSessions], async (t) => {
+    const all = await assertNotReversed(t, p);
+    const client = await t.get(STORES.clients, p.clientId);
 
-  if (p.trainerId && p.sessions) {
-    if (!client) throw new Error('Клієнта не знайдено — заняття неможливо списати');
-    await debitTrainerPackage(client, p.sessions, p.trainerId);
-  }
+    if (p.trainerId && p.sessions) {
+      if (!client) throw new Error('Клієнта не знайдено — заняття неможливо списати');
+      await debitTrainerPackage(client, p.sessions, p.trainerId, t);
+    }
 
-  const record = await reversalRecord(p, 'скасування · ' + reason);
-  if (client && subscriptionBelongsToPayment(client, p, all)) {
-    record.revokedSubscription = client.subscription;
-    client.subscription = null;
-    await put(STORES.clients, client);
-  }
-  await put(STORES.payments, record);
-  return record;
+    const record = reversalRecord(p, 'скасування · ' + reason, shiftId);
+    if (client && subscriptionBelongsToPayment(client, p, all)) {
+      record.revokedSubscription = client.subscription;
+      client.subscription = null;
+      await t.put(STORES.clients, client);
+    }
+    await t.put(STORES.payments, record);
+    return record;
+  });
 }
 
 // p — запис скасування. Повертає { record, subscription }, де subscription:
@@ -114,26 +122,29 @@ export async function cancelPayment(p, reason) {
 // абонемент не анулювало, повертати нічого.
 export async function restorePayment(p) {
   if (!(p.amount < 0 && p.reversalOf)) throw new Error('Відновити можна лише скасування');
-  await assertNotReversed(p);
-  const client = await get(STORES.clients, p.clientId);
+  const shiftId = await currentShiftId(); // до транзакції — див. db.js: withTransaction
+  return withTransaction([STORES.payments, STORES.clients, STORES.trainerSessions, STORES.trainers], async (t) => {
+    await assertNotReversed(t, p);
+    const client = await t.get(STORES.clients, p.clientId);
 
-  if (p.trainerId && p.sessions && client) {
-    await creditTrainerPackage(client, p.sessions, p.trainerId);
-  }
-
-  const record = await reversalRecord(p, 'відновлення');
-  let subscription = null;
-  if (p.revokedSubscription && client) {
-    if (client.subscription) {
-      subscription = 'conflict';
-      record.note += ' · абонемент не повернуто: у клієнта вже інший';
-    } else {
-      // Прив'язка до запису відновлення — його теж можна скасувати знову
-      client.subscription = { ...p.revokedSubscription, paymentId: record.id };
-      await put(STORES.clients, client);
-      subscription = 'restored';
+    if (p.trainerId && p.sessions && client) {
+      await creditTrainerPackage(client, p.sessions, p.trainerId, t);
     }
-  }
-  await put(STORES.payments, record);
-  return { record, subscription };
+
+    const record = reversalRecord(p, 'відновлення', shiftId);
+    let subscription = null;
+    if (p.revokedSubscription && client) {
+      if (client.subscription) {
+        subscription = 'conflict';
+        record.note += ' · абонемент не повернуто: у клієнта вже інший';
+      } else {
+        // Прив'язка до запису відновлення — його теж можна скасувати знову
+        client.subscription = { ...p.revokedSubscription, paymentId: record.id };
+        await t.put(STORES.clients, client);
+        subscription = 'restored';
+      }
+    }
+    await t.put(STORES.payments, record);
+    return { record, subscription };
+  });
 }

@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { CONFIG } from '../config.js';
-import { STORES, get, put, getMeta, setMeta } from '../db.js';
+import { STORES, get, createClientWithCard } from '../db.js';
 import { evaluateAccess, formatDate, daysUntilExpiry, EXPIRY_REMINDER_DAYS } from '../access.js';
 import { checkIn, checkOut, cancelCheckIn, findOpenVisit, listOpenVisits, withinUndoWindow, reopenVisit, withinCheckOutUndoWindow } from '../visits.js';
 import { getCurrentShift } from '../shifts.js';
@@ -79,16 +79,9 @@ function UnknownCardForm({ code, onCreated }) {
       archivedAt: null,
       subscription: null
     };
-    await put(STORES.clients, client);
-    // Якщо відскановано картку у форматі авто-номера (HC####), підняти
-    // лічильник, щоб nextCardId() пізніше не згенерував той самий номер
-    // і тихо не перезаписав цього клієнта (див. herkules-cardid-collision-bug).
-    const m = new RegExp(`^${CONFIG.CARD_PREFIX}(\\d+)$`).exec(code);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      const cur = await getMeta('cardCounter', 0);
-      if (n > cur) await setMeta('cardCounter', n);
-    }
+    // Клієнт + підняття лічильника карток (якщо номер у форматі HC####) —
+    // в одній транзакції, див. db.js: createClientWithCard
+    await createClientWithCard(client, CONFIG.CARD_PREFIX);
     onCreated(client);
   };
 
