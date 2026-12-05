@@ -38,6 +38,7 @@ export async function sellSubscription(client, tariff, { startDate, method, cash
     card = method === 'card' ? tariff.price : 0;
   }
 
+  const paymentId = crypto.randomUUID();
   client.subscription = {
     tariffId: tariff.id,
     title: tariff.title,
@@ -45,11 +46,14 @@ export async function sellSubscription(client, tariff, { startDate, method, cash
     endDate: addDays(startDate, tariff.days - 1),
     visitsTotal: tariff.visits,
     visitsLeft: tariff.visits,
-    freeze: { active: false, since: null, reason: null, daysUsed: 0 }
+    freeze: { active: false, since: null, reason: null, daysUsed: 0 },
+    // Якою оплатою куплено — скасування саме цієї оплати (payments.js:
+    // cancelPayment) анулює абонемент, а скасування старішої — ні.
+    paymentId
   };
   await put(STORES.clients, client);
   const payment = {
-    id: crypto.randomUUID(),
+    id: paymentId,
     clientId: client.id,
     date: new Date().toISOString(),
     amount: tariff.price,

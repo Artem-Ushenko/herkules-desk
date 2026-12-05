@@ -8,6 +8,28 @@ export function paymentSplit(p) {
   return { cash, card };
 }
 
+// Які оплати зараз скасовані — з урахуванням усього ланцюжка компенсуючих
+// записів: оплата ← скасування ← відновлення ← скасування ← … (кожен запис
+// має reversalOf = id попереднього, і кожен компенсується не більше разу).
+// Непарна довжина ланцюжка після оплати = оплата скасована, парна = діє.
+// Повертає Set id ПОЧАТКОВИХ оплат (без reversalOf), які зараз скасовані.
+export function cancelledPaymentIds(payments) {
+  const reversalOf = new Map();
+  for (const p of payments) if (p.reversalOf) reversalOf.set(p.reversalOf, p);
+  const cancelled = new Set();
+  for (const p of payments) {
+    if (p.reversalOf) continue;
+    let depth = 0;
+    const seen = new Set([p.id]);
+    for (let r = reversalOf.get(p.id); r && !seen.has(r.id); r = reversalOf.get(r.id)) {
+      seen.add(r.id);
+      depth++;
+    }
+    if (depth % 2 === 1) cancelled.add(p.id);
+  }
+  return cancelled;
+}
+
 export function paymentMethodLabel(p) {
   const { cash, card } = paymentSplit(p);
   if (cash > 0 && card > 0) return `💵 ${fmtMoney(cash)} · 💳 ${fmtMoney(card)}`;

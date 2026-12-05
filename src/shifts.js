@@ -17,6 +17,7 @@
 import { CONFIG } from './config.js';
 import { STORES, getAll, getAllByIndex, put, getMeta, setMeta } from './db.js';
 import { trySendReport, formatShiftCloseReport } from './cloud.js';
+import { cancelledPaymentIds } from './utils.js';
 
 export async function getCurrentShift() {
   const all = await getAll(STORES.shifts);
@@ -71,10 +72,8 @@ export async function summarize(shift) {
   // нова оплата. Стан («скасовано й не відновлено») визначається по ВСІХ
   // платежах, а не лише цієї зміни — скасувати можна й оплату з минулої
   // зміни (SalesScreen фільтрує лише по даті, не по зміні).
-  const reversedIds = new Set(allPayments.map((p) => p.reversalOf).filter(Boolean));
-  const cancelledIds = new Set(
-    allPayments.filter((r) => r.reversalOf && !reversedIds.has(r.id)).map((r) => r.reversalOf)
-  );
+  // Ланцюжок скасування/відновлення може бути будь-якої довжини (utils.js).
+  const cancelledIds = cancelledPaymentIds(allPayments);
   const counted = shiftPayments.filter((p) => !p.reversalOf && !cancelledIds.has(p.id));
 
   // cashAmount/cardAmount — платежі після впровадження розділеної оплати;
