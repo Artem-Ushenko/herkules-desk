@@ -7,12 +7,13 @@ import { describe, it, expect } from 'vitest';
 
 const {
   STORES, get, getAll, getAllByIndex, put, getMeta, setMeta,
-  withTransaction, importSnapshot, exportSnapshot, renameClientCard, createClientWithCard, deleteClientWithHistory, updateClient
+  withTransaction, importSnapshot, exportSnapshot, renameClientCard, createClientWithCard, deleteClientAnonymized, updateClient,
+  isDeletedClientId, DELETED_CLIENT_NAME
 } = await import('./db.js');
 const { checkIn, cancelCheckIn } = await import('./visits.js');
 const {
   sellSubscription, freezeSubscription, unfreezeSubscription, editSubscription,
-  addTrainer, sellTrainerPackage, cancelTrainerSessions, editTrainerPackage
+  addTrainer, sellTrainerPackage, cancelTrainerSessions, editTrainerPackage, getTrainerClientBreakdown
 } = await import('./subscriptions.js');
 const { cancelPayment } = await import('./payments.js');
 
@@ -121,14 +122,47 @@ describe('операції з клієнтом', () => {
     expect((await get(STORES.clients, 'HC0042')).name).toBe('Зі стійки');
   });
 
-  it('deleteClientWithHistory: клієнт, візити й оплати — разом', async () => {
-    const c = await newClient();
-    await sellSubscription(c, MONTH, { startDate: '2026-12-01', method: 'cash' });
+  it('deleteClientAnonymized: особисті дані стерто, гроші й заняття лишились знеособленими', async () => {
+    const c = await newClient({ name: 'Іван Секретний', phone: '0671112233', medicalNotes: 'астма' });
+    const subPay = await sellSubscription(c, MONTH, { startDate: '2026-12-01', method: 'cash' });
+    const trainer = await addTrainer('Зоряна');
+    const pkgPay = await sellTrainerPackage(await get(STORES.clients, c.id), { sessions: 3, pricePerSession: 400, trainerId: trainer.id, method: 'card' });
+    const visit = await checkIn(await get(STORES.clients, c.id));
+    await cancelCheckIn(visit, { adminOverride: true }); // запис у журнал адміністратора з номером картки
     await checkIn(await get(STORES.clients, c.id));
-    await deleteClientWithHistory(c.id);
+
+    const anonId = await deleteClientAnonymized(c.id);
+    expect(anonId).toMatch(/^DEL-/);
+    expect(isDeletedClientId(anonId)).toBe(true);
     expect(await get(STORES.clients, c.id)).toBeUndefined();
-    expect(await getAllByIndex(STORES.visits, 'clientId', c.id)).toHaveLength(0);
+
+    // Жодного сліду номера картки чи імені в історії
+    const everything = JSON.stringify({
+      visits: await getAll(STORES.visits),
+      payments: await getAll(STORES.payments),
+      sessions: await getAll(STORES.trainerSessions),
+      adminLog: await getMeta('adminLog', [])
+    });
+    expect(everything).not.toContain(c.id);
+    expect(everything).not.toContain('Іван Секретний');
+    expect(everything).not.toContain('0671112233');
+
+    // Гроші й заняття на місці
+    const payments = await getAllByIndex(STORES.payments, 'clientId', anonId);
+    expect(payments.map((p) => p.id).sort()).toEqual([subPay.id, pkgPay.id].sort());
+    expect(payments.reduce((s, p) => s + p.amount, 0)).toBe(2000);
+    expect(await getAllByIndex(STORES.visits, 'clientId', anonId)).toHaveLength(1);
+    const breakdown = await getTrainerClientBreakdown(trainer.id);
+    expect(breakdown).toEqual([expect.objectContaining({ clientId: anonId, clientName: DELETED_CLIENT_NAME, count: 3 })]);
+    expect((await getAll(STORES.trainerSessions)).filter((l) => l.trainerId === trainer.id && !l.cancelledAt)).toHaveLength(3);
+
+    // Звільнений номер картки — новий клієнт без чужої історії
+    await createClientWithCard({ id: c.id, type: 'member', name: 'Новий', subscription: null }, 'HC');
     expect(await getAllByIndex(STORES.payments, 'clientId', c.id)).toHaveLength(0);
+  });
+
+  it('deleteClientAnonymized: неіснуючий клієнт — помилка, нічого не змінено', async () => {
+    await expect(deleteClientAnonymized('HC-нема')).rejects.toThrow(/не знайдено/);
   });
 });
 

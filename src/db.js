@@ -240,17 +240,42 @@ export async function createClientWithCard(client, prefix) {
   });
 }
 
-// Повне видалення клієнта з історією (розділ 8, персональні дані) — одна
-// транзакція, щоб не лишилось «осиротілих» візитів/оплат без клієнта.
-export async function deleteClientWithHistory(id) {
-  return withTransaction([STORES.clients, STORES.visits, STORES.payments], async (t) => {
-    const [visits, payments] = await Promise.all([
+// Видалення клієнта зі знеособленням історії (розділ 8, персональні дані).
+// Картка клієнта (ім'я, телефон, дата народження, медичні нотатки, згода)
+// видаляється повністю. Візити, оплати й зараховані заняття з тренером
+// лишаються — інакше «тихо» зменшувались би виторг і зарплата тренерів за
+// минулі місяці, — але без жодних особистих даних: номер картки замінюється
+// випадковим DEL-…, ім'я в записах занять — на «Видалений клієнт». Звільнений
+// номер картки можна видати новому клієнту — чужа історія до нього не
+// прив'яжеться. Одна транзакція: або знеособлено все, або нічого.
+export const DELETED_CLIENT_PREFIX = 'DEL-';
+export const DELETED_CLIENT_NAME = 'Видалений клієнт';
+
+export function isDeletedClientId(id) {
+  return typeof id === 'string' && id.startsWith(DELETED_CLIENT_PREFIX);
+}
+
+export async function deleteClientAnonymized(id) {
+  const anonId = DELETED_CLIENT_PREFIX + crypto.randomUUID().slice(0, 8);
+  return withTransaction([STORES.clients, STORES.visits, STORES.payments, STORES.trainerSessions, STORES.meta], async (t) => {
+    if (!(await t.get(STORES.clients, id))) throw new Error(`Клієнта ${id} не знайдено`);
+    const [visits, payments, sessions, adminLog] = await Promise.all([
       t.getAllByIndex(STORES.visits, 'clientId', id),
-      t.getAllByIndex(STORES.payments, 'clientId', id)
+      t.getAllByIndex(STORES.payments, 'clientId', id),
+      t.getAll(STORES.trainerSessions),
+      t.getMeta('adminLog', [])
     ]);
-    for (const v of visits) await t.remove(STORES.visits, v.id);
-    for (const p of payments) await t.remove(STORES.payments, p.id);
+    for (const v of visits) await t.put(STORES.visits, { ...v, clientId: anonId });
+    for (const p of payments) await t.put(STORES.payments, { ...p, clientId: anonId });
+    for (const l of sessions.filter((l) => l.clientId === id)) {
+      await t.put(STORES.trainerSessions, { ...l, clientId: anonId, clientName: DELETED_CLIENT_NAME });
+    }
+    // Журнал дій адміністратора теж посилається на номер картки
+    if (adminLog.some((e) => e.details?.clientId === id)) {
+      await t.setMeta('adminLog', adminLog.map((e) => (e.details?.clientId === id ? { ...e, details: { ...e.details, clientId: anonId } } : e)));
+    }
     await t.remove(STORES.clients, id);
+    return anonId;
   });
 }
 

@@ -12,7 +12,7 @@
 // дія, що доступна і з картки клієнта (ClientsScreen.jsx: TrainerBox).
 
 import { useEffect, useState } from 'react';
-import { STORES, get } from '../db.js';
+import { STORES, get, isDeletedClientId } from '../db.js';
 import {
   addTrainer, renameTrainer, setTrainerArchived, getTrainerMonthlyStats,
   getTrainers, getTrainerClientBreakdown, cancelTrainerSessions
@@ -193,10 +193,17 @@ function TrainerCard({ id }) {
             const n = Math.max(0, Math.round(Number(cancelCounts[r.clientId] ?? '1')) || 0);
             return (
               <tr key={r.clientId}>
-                <td><a href={'#clients/' + r.clientId}>{r.clientName}</a></td>
+                <td>
+                  {isDeletedClientId(r.clientId)
+                    ? <span className="muted">{r.clientName}</span>
+                    : <a href={'#clients/' + r.clientId}>{r.clientName}</a>}
+                </td>
                 <td>{r.count}</td>
                 <td>{fmtDateTime(r.lastDate)}</td>
-                {allTime && (
+                {allTime && isDeletedClientId(r.clientId) && (
+                  <td className="muted" title="Клієнта видалено — рахунку занять, з якого можна було б списати, більше немає">—</td>
+                )}
+                {allTime && !isDeletedClientId(r.clientId) && (
                   <td>
                     <input
                       type="number" min={1} max={r.count} style={{ width: 60 }}

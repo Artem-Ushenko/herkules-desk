@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { CONFIG } from '../config.js';
-import { STORES, getAll } from '../db.js';
+import { STORES, getAll, isDeletedClientId, DELETED_CLIENT_NAME } from '../db.js';
 import { toISODate } from '../access.js';
 import { fmtDateTime, downloadCSV } from '../utils.js';
 
@@ -61,7 +61,9 @@ export default function JournalScreen() {
         <button type="button" onClick={() => downloadCSV(`журнал-${from}-${to}.csv`, [
           ['День', 'Вхід', 'Вихід', 'Тривалість', 'Клієнт', 'Картка', 'Тип', 'Абонемент', 'Автозакрито'],
           ...visible.map((v) => [businessDate(v.checkIn), fmtDateTime(v.checkIn),
-            v.checkOut ? fmtDateTime(v.checkOut) : '', duration(v), names.get(v.clientId) || '', v.clientId,
+            v.checkOut ? fmtDateTime(v.checkOut) : '', duration(v),
+            isDeletedClientId(v.clientId) ? DELETED_CLIENT_NAME : (names.get(v.clientId) || ''),
+            isDeletedClientId(v.clientId) ? '' : v.clientId,
             v.clientType, v.subscriptionTitle, v.autoClosed ? 'так' : ''])
         ])}>Експорт CSV</button>
       </div>
@@ -79,7 +81,11 @@ export default function JournalScreen() {
                 ? <span className="badge med">автозакрито 23:00</span>
                 : (v.checkOut ? new Date(v.checkOut).toLocaleTimeString('uk', { hour: '2-digit', minute: '2-digit' }) : <span className="status-ok">у залі</span>)}</td>
               <td>{duration(v)}</td>
-              <td><a href={'#clients/' + v.clientId}>{names.get(v.clientId) || v.clientId}</a></td>
+              <td>
+                {isDeletedClientId(v.clientId)
+                  ? <span className="muted">{DELETED_CLIENT_NAME}</span>
+                  : <a href={'#clients/' + v.clientId}>{names.get(v.clientId) || v.clientId}</a>}
+              </td>
               <td>{v.clientType === 'member' ? 'клієнт' : v.clientType === 'guest' ? 'гість' : 'тренер'}</td>
               <td className="muted">{v.subscriptionTitle}</td>
             </tr>

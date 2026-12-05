@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { CONFIG } from '../config.js';
-import { STORES, get, getAll, getAllByIndex, put, nextCardId, renameClientCard, deleteClientWithHistory, updateClient } from '../db.js';
+import { STORES, get, getAll, getAllByIndex, put, nextCardId, renameClientCard, deleteClientAnonymized, updateClient } from '../db.js';
 import { evaluateAccess, formatDate, toISODate } from '../access.js';
 import { listOpenVisits } from '../visits.js';
 import {
@@ -623,12 +623,13 @@ function ClientCard({ id }) {
         ) : (
           <button type="button" onClick={async () => { await updateClient(client.id, () => ({ archivedAt: new Date().toISOString() })); load(); }}>В архів</button>
         )}
-        {/* Повне видалення разом з історією — вимога розділу 8 про персональні дані */}
+        {/* Видалення зі знеособленням історії — розділ 8 про персональні дані (db.js: deleteClientAnonymized) */}
         <ArmedButton
           label="Видалити назавжди"
-          confirmLabel="⚠ Видалити клієнта і ВСЮ історію? Це незворотно"
+          title="Імʼя, телефон, медичні нотатки та інші особисті дані буде стерто. Оплати, візити й заняття з тренером лишаться у звітах як «Видалений клієнт» — виторг і зарплата тренерів за минулі місяці не зміняться."
+          confirmLabel="⚠ Стерти особисті дані клієнта назавжди? Оплати й візити лишаться у звітах без імені. Це незворотно"
           onConfirm={async () => {
-            await deleteClientWithHistory(id);
+            await deleteClientAnonymized(id);
             location.hash = '#clients';
           }}
         />

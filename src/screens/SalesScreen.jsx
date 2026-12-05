@@ -4,7 +4,7 @@
 // на практиці касир іноді натискає не той варіант.
 
 import { useEffect, useState } from 'react';
-import { STORES, getAll, CANCEL_REASONS } from '../db.js';
+import { STORES, getAll, CANCEL_REASONS, isDeletedClientId, DELETED_CLIENT_NAME } from '../db.js';
 import { toISODate } from '../access.js';
 import { fmtMoney, fmtDateTime, downloadCSV, paymentSplit } from '../utils.js';
 import ArmedButton from '../components/ArmedButton.jsx';
@@ -155,7 +155,7 @@ export default function SalesScreen() {
           ...visible.map((p) => {
             const { cash, card } = paymentSplit(p);
             const sign = p.amount < 0 ? -1 : 1;
-            return [fmtDateTime(p.date), names.get(p.clientId) || p.clientId, p.item,
+            return [fmtDateTime(p.date), isDeletedClientId(p.clientId) ? DELETED_CLIENT_NAME : (names.get(p.clientId) || p.clientId), p.item,
               p.amount, sign * cash, sign * card, p.note || ''];
           })
         ])}>Експорт CSV</button>
@@ -170,7 +170,11 @@ export default function SalesScreen() {
           {visible.map((p) => (
             <tr key={p.id}>
               <td>{fmtDateTime(p.date)}</td>
-              <td><a href={'#clients/' + p.clientId}>{names.get(p.clientId) || p.clientId}</a></td>
+              <td>
+                {isDeletedClientId(p.clientId)
+                  ? <span className="muted">{DELETED_CLIENT_NAME}</span>
+                  : <a href={'#clients/' + p.clientId}>{names.get(p.clientId) || p.clientId}</a>}
+              </td>
               <td>{p.item}{p.note ? ` (${p.note})` : ''}</td>
               <td className={p.amount < 0 ? 'status-deny' : ''}>{fmtMoney(p.amount)}</td>
               <td><MethodCell payment={p} onSaved={onMethodSaved} /></td>
@@ -184,6 +188,10 @@ export default function SalesScreen() {
                     >
                       Скасувати оплату
                     </button>
+                  ) : isDeletedClientId(p.clientId) ? (
+                    <span className="muted" title="Клієнта видалено разом з рахунком занять — списати куплені заняття немає з чого.">
+                      Не можна скасувати: клієнта видалено
+                    </span>
                   ) : (
                     <span className="muted" title="На рахунку клієнта вже не вистачає нескасованих занять цього тренера, щоб покрити цю покупку — частину, вочевидь, уже скасовано окремо (картка клієнта чи картка тренера).">
                       Не можна скасувати: бракує нескасованих занять на рахунку
