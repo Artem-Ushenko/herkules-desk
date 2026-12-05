@@ -30,6 +30,14 @@ function money(n) {
   return `${Math.round(Number(n) || 0).toLocaleString('uk-UA')} ₴`;
 }
 
+// 1 тренування, 2 тренування, 5 тренувань, 11 тренувань, 21 тренування
+function sessionsWord(n) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 >= 1 && mod10 <= 4 && !(mod100 >= 11 && mod100 <= 14)) return 'тренування';
+  return 'тренувань';
+}
+
 // Заголовок з назвою клубу на окремому рядку відокремлює звіт від звітів
 // сестринського проєкту (Геркулес Шоп, mini_shop_POS), що йдуть у той самий
 // Telegram-чат власника.
@@ -45,6 +53,11 @@ export function formatShiftCloseReport(shift) {
     `💰 Оплат разом: ${shift.paymentCount} на суму <b>${money(shift.total)}</b> ` +
       `(готівка ${money(shift.cashTotal)} · картка ${money(shift.cardTotal)})`
   ];
+  // Записи змін, закритих до появи поля, його не мають — рядок просто не пишеться
+  if (shift.trainerSessions?.length) {
+    lines.push('🤝 Персональні тренування: ' +
+      shift.trainerSessions.map((t) => `${esc(t.name)} ${t.sessions} ${sessionsWord(t.sessions)}`).join(', '));
+  }
   if (!bySystem) {
     lines.push(`💵 Готівка на початку зміни: ${money(shift.openingCash ?? 0)}`);
     lines.push(shift.countedCash != null

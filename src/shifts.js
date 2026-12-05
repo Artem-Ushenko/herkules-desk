@@ -60,10 +60,11 @@ export async function removeStaffName(name) {
 // Експортується окремо від closeRecord, щоб екран закриття міг показати
 // попередній підсумок (і очікувану готівку) ще ДО фактичного закриття зміни.
 export async function summarize(shift) {
-  const [visits, shiftPayments, allPayments] = await Promise.all([
+  const [visits, shiftPayments, allPayments, trainers] = await Promise.all([
     getAllByIndex(STORES.visits, 'shiftId', shift.id),
     getAllByIndex(STORES.payments, 'shiftId', shift.id),
-    getAll(STORES.payments)
+    getAll(STORES.payments),
+    getAll(STORES.trainers)
   ]);
 
   // Скасовані оплати не рахуються у звіті зовсім — ні сума, ні кількість:
@@ -89,7 +90,24 @@ export async function summarize(shift) {
   const buyerIds = new Set(subscriptionSales.map((p) => p.clientId));
   const plainVisitCount = visits.filter((v) => !buyerIds.has(v.clientId)).length;
 
+  // Персональні тренування за зміну по тренерах (Telegram-звіт: «Зоряна
+  // 1 тренування, Маргарита 2 тренування»). Джерело — ті самі нескасовані
+  // оплати пакетів тренера, що й у сумах звіту (заняття зараховуються тренеру
+  // одразу при продажі — subscriptions.js: sellTrainerPackage). Ім'я — поточне
+  // з реєстру тренерів; якщо тренера вже немає — з назви позиції в оплаті.
+  const trainerNames = new Map(trainers.map((t) => [t.id, t.name]));
+  const byTrainer = new Map();
+  for (const p of counted) {
+    if (!p.trainerId || !p.sessions) continue;
+    const name = trainerNames.get(p.trainerId) || /^Тренер (.+?) \(/.exec(p.item || '')?.[1] || 'Тренер';
+    const entry = byTrainer.get(p.trainerId) || { name, sessions: 0 };
+    entry.sessions += p.sessions;
+    byTrainer.set(p.trainerId, entry);
+  }
+  const trainerSessions = [...byTrainer.values()].sort((a, b) => a.name.localeCompare(b.name, 'uk'));
+
   return {
+    trainerSessions,
     visitCount: visits.length,
     plainVisitCount,
     subscriptionSaleCount: subscriptionSales.length,

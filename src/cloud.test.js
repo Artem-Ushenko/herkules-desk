@@ -46,6 +46,19 @@ describe('formatShiftCloseReport', () => {
     expect(text).toContain('автоматично системою');
   });
 
+  it('персональні тренування по тренерах — імʼя і кількість з відмінюванням', () => {
+    const text = formatShiftCloseReport({
+      ...closedShift,
+      trainerSessions: [{ name: 'Зоряна', sessions: 1 }, { name: 'Маргарита', sessions: 2 }, { name: 'Олег', sessions: 5 }]
+    });
+    expect(text).toContain('🤝 Персональні тренування: Зоряна 1 тренування, Маргарита 2 тренування, Олег 5 тренувань');
+  });
+
+  it('без тренувань (і в старих записах змін) — рядка немає', () => {
+    expect(formatShiftCloseReport(closedShift)).not.toContain('Персональні тренування');
+    expect(formatShiftCloseReport({ ...closedShift, trainerSessions: [] })).not.toContain('Персональні тренування');
+  });
+
   it('екранує HTML-спецсимволи в імені співробітника', () => {
     const text = formatShiftCloseReport({ ...closedShift, staff: '<b>Хакер</b>&' });
     expect(text).not.toContain('<b>Хакер</b>');

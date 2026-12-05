@@ -202,4 +202,27 @@ describe('звіт зміни: ланцюжок скасувань', () => {
     const closed = await closeCurrentShift('staff', 500);
     expect(closed.expectedCash).toBe(500);
   });
+
+  it('тренування за зміну по тренерах, без скасованих оплат', async () => {
+    await clear(STORES.payments);
+    if (await getCurrentShift()) await closeCurrentShift();
+    const { shift } = await openShift('Оксана', 0);
+
+    const zoriana = await addTrainer('Зоряна');
+    const marharyta = await addTrainer('Маргарита');
+    const a = await newClient();
+    const b = await newClient();
+    await sellTrainerPackage(a, { sessions: 1, pricePerSession: 400, trainerId: zoriana.id, method: 'cash' });
+    await sellTrainerPackage(b, { sessions: 2, pricePerSession: 400, trainerId: marharyta.id, method: 'card' });
+    const cancelled = await sellTrainerPackage(await reload(a.id), { sessions: 3, pricePerSession: 400, trainerId: zoriana.id, method: 'cash' });
+    await cancelPayment(cancelled, 'помилка');
+
+    const stats = await summarize(shift);
+    expect(stats.trainerSessions).toEqual([
+      { name: 'Зоряна', sessions: 1 },
+      { name: 'Маргарита', sessions: 2 }
+    ]);
+    const closed = await closeCurrentShift('staff', 400);
+    expect(closed.trainerSessions).toHaveLength(2);
+  });
 });
