@@ -2,7 +2,7 @@
 // Візит списується на вході (правило 3.2) — люди йдуть не відмічаючись.
 
 import { CONFIG } from './config.js';
-import { STORES, get, put, getAllByIndex, withTransaction } from './db.js';
+import { STORES, get, put, getAllByIndex, withTransaction, updateClient } from './db.js';
 import { currentShiftId } from './shifts.js';
 
 export function listOpenVisits() {
@@ -31,15 +31,15 @@ export async function checkIn(client) {
     clientType: client.type,
     shiftId // для звіту чергування (shifts.js) — не блокує вхід, якщо зміни нема
   };
-  // Візит і списання з балансу — разом або ніяк
-  const counted = hasCountedVisits(client);
-  await withTransaction([STORES.visits, STORES.clients], async (t) => {
+  // Візит і списання з балансу — разом або ніяк; баланс — від свіжої копії
+  // клієнта з бази (db.js: updateClient), не від об'єкта з екрана
+  const saved = await withTransaction([STORES.visits, STORES.clients], async (t) => {
     await t.put(STORES.visits, visit);
-    if (counted) {
-      await t.put(STORES.clients, { ...client, subscription: { ...client.subscription, visitsLeft: client.subscription.visitsLeft - 1 } });
-    }
+    return updateClient(client.id, (c) => (hasCountedVisits(c)
+      ? { subscription: { ...c.subscription, visitsLeft: c.subscription.visitsLeft - 1 } }
+      : null), t);
   });
-  if (counted) client.subscription.visitsLeft -= 1;
+  Object.assign(client, saved);
   return visit;
 }
 

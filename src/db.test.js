@@ -7,10 +7,13 @@ import { describe, it, expect } from 'vitest';
 
 const {
   STORES, get, getAll, getAllByIndex, put, getMeta, setMeta,
-  withTransaction, importSnapshot, exportSnapshot, renameClientCard, createClientWithCard, deleteClientWithHistory
+  withTransaction, importSnapshot, exportSnapshot, renameClientCard, createClientWithCard, deleteClientWithHistory, updateClient
 } = await import('./db.js');
 const { checkIn, cancelCheckIn } = await import('./visits.js');
-const { sellSubscription } = await import('./subscriptions.js');
+const {
+  sellSubscription, freezeSubscription, unfreezeSubscription, editSubscription,
+  addTrainer, sellTrainerPackage, cancelTrainerSessions, editTrainerPackage
+} = await import('./subscriptions.js');
 const { cancelPayment } = await import('./payments.js');
 
 const MONTH = { id: 't-month', title: 'Місяць', days: 30, visits: 10, price: 800 };
@@ -153,5 +156,119 @@ describe('візити й оплати', () => {
     expect(results.find((r) => r.status === 'rejected').reason.message).toMatch(/уже скасовано/);
     const reversals = (await getAll(STORES.payments)).filter((p) => p.reversalOf === pay.id);
     expect(reversals).toHaveLength(1);
+  });
+});
+
+// Пункт 6 аналізу: картку клієнта відкрито на екрані давно, а тим часом
+// клієнта відсканували на стійці чи продали йому заняття. Дія з картки не
+// має повертати старі значення (запис цілого застарілого об'єкта).
+describe('застарілий об\'єкт клієнта з екрана', () => {
+  async function memberWithSub() {
+    const c = await newClient();
+    await sellSubscription(c, MONTH, { startDate: '2026-12-01', method: 'cash' });
+    return c.id;
+  }
+  const load = (id) => get(STORES.clients, id);
+
+  it('заморозка зі старої картки не повертає списаний на стійці візит', async () => {
+    const id = await memberWithSub();
+    const staleCard = await load(id); // картку відкрито
+    await checkIn(await load(id)); // скан на стійці: 10 → 9
+    await freezeSubscription(staleCard, 'injury');
+    const saved = await load(id);
+    expect(saved.subscription.visitsLeft).toBe(9);
+    expect(saved.subscription.freeze.active).toBe(true);
+    expect(staleCard.subscription.visitsLeft).toBe(9); // об'єкт екрана оновлено
+  });
+
+  it('розморозка зі старої картки — теж від свіжих даних', async () => {
+    const id = await memberWithSub();
+    await freezeSubscription(await load(id), 'other');
+    const staleCard = await load(id);
+    const desk = await load(id);
+    desk.subscription.visitsLeft = 3; // хтось змінив залишок напряму
+    await put(STORES.clients, desk);
+    expect(await unfreezeSubscription(staleCard)).toBe(0);
+    const saved = await load(id);
+    expect(saved.subscription.visitsLeft).toBe(3);
+    expect(saved.subscription.freeze.active).toBe(false);
+  });
+
+  it('два входи з двох старих копій — списано обидва візити', async () => {
+    const id = await memberWithSub();
+    const a = await load(id);
+    const b = await load(id);
+    await checkIn(a);
+    await checkIn(b);
+    expect((await load(id)).subscription.visitsLeft).toBe(8);
+  });
+
+  it('два продажі занять зі старих копій картки — заняття складаються', async () => {
+    const c = await newClient();
+    const trainer = await addTrainer('Маргарита');
+    const a = await load(c.id);
+    const b = await load(c.id);
+    await sellTrainerPackage(a, { sessions: 2, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    await sellTrainerPackage(b, { sessions: 3, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    const saved = await load(c.id);
+    expect(saved.trainerPackage.sessionsLeft).toBe(5);
+    expect(saved.trainerPackage.sessionsTotal).toBe(5);
+  });
+
+  it('скасування занять зі старої картки перевіряє свіжий залишок', async () => {
+    const c = await newClient();
+    const trainer = await addTrainer('Зоряна');
+    await sellTrainerPackage(await load(c.id), { sessions: 2, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    const staleCard = await load(c.id);
+    await cancelTrainerSessions(await load(c.id), 2); // скасували з картки тренера
+    await expect(cancelTrainerSessions(staleCard, 1)).rejects.toThrow(/Недостатньо занять/);
+    expect((await load(c.id)).trainerPackage.sessionsLeft).toBe(0);
+  });
+
+  it('правка пакета чи абонемента не чіпає іншого', async () => {
+    const id = await memberWithSub();
+    const trainer = await addTrainer('Олег');
+    await sellTrainerPackage(await load(id), { sessions: 4, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    const staleCard = await load(id);
+    await checkIn(await load(id));
+    await editTrainerPackage(staleCard, { sessionsTotal: 4, sessionsLeft: 3 });
+    const saved = await load(id);
+    expect(saved.trainerPackage.sessionsLeft).toBe(3);
+    expect(saved.subscription.visitsLeft).toBe(9);
+
+    const staleSub = await load(id);
+    await sellTrainerPackage(await load(id), { sessions: 1, pricePerSession: 400, trainerId: trainer.id, method: 'cash' });
+    const s = staleSub.subscription;
+    await editSubscription(staleSub, { title: 'Виправлено', startDate: s.startDate, endDate: s.endDate, visitsTotal: s.visitsTotal, visitsLeft: s.visitsLeft });
+    const after = await load(id);
+    expect(after.subscription.title).toBe('Виправлено');
+    expect(after.trainerPackage.sessionsLeft).toBe(4);
+  });
+
+  it('форма редагування (updateClient з полями форми) не повертає старий абонемент', async () => {
+    const id = await memberWithSub();
+    const staleForm = await load(id);
+    await checkIn(await load(id));
+    await updateClient(id, () => ({ name: 'Нове імʼя', phone: '0500000000' }));
+    const saved = await load(id);
+    expect(saved.name).toBe('Нове імʼя');
+    expect(saved.subscription.visitsLeft).toBe(9);
+    expect(staleForm.subscription.visitsLeft).toBe(10);
+  });
+
+  it('зміна номера з форми — теж від свіжої копії', async () => {
+    const id = await memberWithSub();
+    await checkIn(await load(id));
+    const newId = nextId();
+    const saved = await renameClientCard(id, newId, { name: 'Перейменований' });
+    expect(saved.subscription.visitsLeft).toBe(9);
+    expect((await load(newId)).name).toBe('Перейменований');
+  });
+
+  it('updateClient: помилка перевірки — нічого не записано', async () => {
+    const id = await memberWithSub();
+    await expect(updateClient(id, () => { throw new Error('не можна'); })).rejects.toThrow('не можна');
+    await expect(updateClient('HC-нема', () => ({ name: 'x' }))).rejects.toThrow(/не знайдено/);
+    expect((await load(id)).subscription.visitsLeft).toBe(10);
   });
 });

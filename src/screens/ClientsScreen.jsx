@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { CONFIG } from '../config.js';
-import { STORES, get, getAll, getAllByIndex, put, nextCardId, renameClientCard, deleteClientWithHistory } from '../db.js';
+import { STORES, get, getAll, getAllByIndex, put, nextCardId, renameClientCard, deleteClientWithHistory, updateClient } from '../db.js';
 import { evaluateAccess, formatDate, toISODate } from '../access.js';
 import { listOpenVisits } from '../visits.js';
 import {
@@ -446,8 +446,7 @@ function ClientCard({ id }) {
         <div className="banner warn-banner">
           ⚠ Згоду на обробку персональних даних не зафіксовано — обовʼязково до першого візиту.{' '}
           <button type="button" className="btn-primary" onClick={async () => {
-            const updated = { ...client, consentAt: new Date().toISOString() };
-            await put(STORES.clients, updated);
+            await updateClient(client.id, () => ({ consentAt: new Date().toISOString() }));
             load();
           }}>Зафіксувати згоду</button>
         </div>
@@ -620,9 +619,9 @@ function ClientCard({ id }) {
 
       <div className="box danger-zone">
         {client.archivedAt ? (
-          <button type="button" onClick={async () => { await put(STORES.clients, { ...client, archivedAt: null }); load(); }}>Повернути з архіву</button>
+          <button type="button" onClick={async () => { await updateClient(client.id, () => ({ archivedAt: null })); load(); }}>Повернути з архіву</button>
         ) : (
-          <button type="button" onClick={async () => { await put(STORES.clients, { ...client, archivedAt: new Date().toISOString() }); load(); }}>В архів</button>
+          <button type="button" onClick={async () => { await updateClient(client.id, () => ({ archivedAt: new Date().toISOString() })); load(); }}>В архів</button>
         )}
         {/* Повне видалення разом з історією — вимога розділу 8 про персональні дані */}
         <ArmedButton
@@ -673,9 +672,10 @@ function ClientForm({ client, presetId = '', onDone, onBack }) {
         return;
       }
     }
-    const updated = {
-      ...c,
-      id: finalId,
+    // Лише поля цієї форми — абонемент, пакет тренера тощо береться зі свіжої
+    // копії в базі (db.js: updateClient): поки форма була відкрита, клієнта
+    // могли відсканувати на стійці чи продати йому заняття.
+    const patch = {
       type,
       name: name.trim(),
       phone: phone.trim(),
@@ -685,18 +685,22 @@ function ClientForm({ client, presetId = '', onDone, onBack }) {
       consentAt: consent ? (c.consentAt || new Date().toISOString()) : '',
       createdAt: c.createdAt || new Date().toISOString()
     };
-    if (!isNew && finalId !== c.id) {
-      // Новий номер, перенесення історії й інші зміни форми — однією транзакцією
-      try {
-        await renameClientCard(c.id, finalId, updated);
-      } catch (err) {
-        setError(err.message);
-        return;
+    let saved;
+    try {
+      if (isNew) {
+        saved = { ...c, ...patch, id: finalId };
+        await put(STORES.clients, saved);
+      } else if (finalId !== c.id) {
+        // Новий номер, перенесення історії й інші зміни форми — однією транзакцією
+        saved = await renameClientCard(c.id, finalId, patch);
+      } else {
+        saved = await updateClient(c.id, () => patch);
       }
-    } else {
-      await put(STORES.clients, updated);
+    } catch (err) {
+      setError(err.message);
+      return;
     }
-    onDone(updated);
+    onDone(saved);
   };
 
   return (

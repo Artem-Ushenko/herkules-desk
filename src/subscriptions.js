@@ -1,7 +1,7 @@
 // Продаж і заморозка абонементів (правила 3.4).
 
 import { CONFIG } from './config.js';
-import { STORES, put, getAll, getMeta, setMeta, withTransaction } from './db.js';
+import { STORES, put, getAll, getMeta, setMeta, withTransaction, updateClient } from './db.js';
 import { toISODate, daysUntilExpiry, EXPIRY_REMINDER_DAYS } from './access.js';
 import { currentShiftId } from './shifts.js';
 
@@ -69,23 +69,29 @@ export async function sellSubscription(client, tariff, { startDate, method, cash
   };
   // Абонемент і оплата — разом або ніяк (інакше збій між записами давав
   // абонемент без оплати)
-  await withTransaction([STORES.clients, STORES.payments], async (t) => {
-    await t.put(STORES.clients, { ...client, subscription });
+  // Клієнт — свіжа копія з бази (db.js: updateClient), а не об'єкт з екрана
+  const saved = await withTransaction([STORES.clients, STORES.payments], async (t) => {
+    const updated = await updateClient(client.id, () => ({ subscription }), t);
     await t.put(STORES.payments, payment);
+    return updated;
   });
-  client.subscription = subscription;
+  Object.assign(client, saved);
   return payment;
 }
 
 // Виправлення вже проданого абонемента (помилка касира при продажу: не той
 // тариф, дата, залишок візитів) — на відміну від Payment/Visit, підписка
 // не історичний запис, а поточний стан клієнта, тому редагується напряму.
+// Усі зміни клієнта нижче — через updateClient (db.js): рахуються від свіжої
+// копії з бази, а не від об'єкта, який міг довго висіти на екрані; потім
+// об'єкт екрана оновлюється (Object.assign), щоб показ одразу був правдивий.
 export async function editSubscription(client, { title, startDate, endDate, visitsTotal, visitsLeft }) {
-  const sub = client.subscription;
-  if (!sub) throw new Error('Немає абонемента');
-  client.subscription = { ...sub, title, startDate, endDate, visitsTotal, visitsLeft };
-  await put(STORES.clients, client);
-  return client.subscription;
+  const saved = await updateClient(client.id, (c) => {
+    if (!c.subscription) throw new Error('Немає абонемента');
+    return { subscription: { ...c.subscription, title, startDate, endDate, visitsTotal, visitsLeft } };
+  });
+  Object.assign(client, saved);
+  return saved.subscription;
 }
 
 // Скільки днів заморозки ще доступно (для причин, крім служби)
@@ -94,34 +100,40 @@ export function freezeAllowance(sub) {
 }
 
 export async function freezeSubscription(client, reason) {
-  const sub = client.subscription;
-  if (!sub) throw new Error('Немає абонемента');
-  if (sub.freeze.active) throw new Error('Абонемент уже заморожено');
-  if (reason !== 'service' && freezeAllowance(sub) <= 0) {
-    throw new Error(`Ліміт заморозки (${CONFIG.MAX_FREEZE_DAYS} дн.) вичерпано`);
-  }
-  sub.freeze.active = true;
-  sub.freeze.since = toISODate(new Date());
-  sub.freeze.reason = reason;
-  await put(STORES.clients, client);
+  const saved = await updateClient(client.id, (c) => {
+    const sub = c.subscription;
+    if (!sub) throw new Error('Немає абонемента');
+    if (sub.freeze.active) throw new Error('Абонемент уже заморожено');
+    if (reason !== 'service' && freezeAllowance(sub) <= 0) {
+      throw new Error(`Ліміт заморозки (${CONFIG.MAX_FREEZE_DAYS} дн.) вичерпано`);
+    }
+    return { subscription: { ...sub, freeze: { ...sub.freeze, active: true, since: toISODate(new Date()), reason } } };
+  });
+  Object.assign(client, saved);
 }
 
 // Розморозка: endDate подовжується на зараховані дні.
 // Служба — без ліміту (ветеранська умова); інші причини — в межах MAX_FREEZE_DAYS
 // сумарно на абонемент, дні понад ліміт не зараховуються.
 export async function unfreezeSubscription(client) {
-  const sub = client.subscription;
-  if (!sub || !sub.freeze.active) throw new Error('Абонемент не заморожено');
-  const frozenDays = Math.max(daysBetween(sub.freeze.since, toISODate(new Date())), 0);
-  const credited = sub.freeze.reason === 'service'
-    ? frozenDays
-    : Math.min(frozenDays, freezeAllowance(sub));
-  sub.endDate = addDays(sub.endDate, credited);
-  if (sub.freeze.reason !== 'service') sub.freeze.daysUsed += credited;
-  sub.freeze.active = false;
-  sub.freeze.since = null;
-  sub.freeze.reason = null;
-  await put(STORES.clients, client);
+  let credited = 0;
+  const saved = await updateClient(client.id, (c) => {
+    const sub = c.subscription;
+    if (!sub || !sub.freeze.active) throw new Error('Абонемент не заморожено');
+    const frozenDays = Math.max(daysBetween(sub.freeze.since, toISODate(new Date())), 0);
+    credited = sub.freeze.reason === 'service'
+      ? frozenDays
+      : Math.min(frozenDays, freezeAllowance(sub));
+    const daysUsed = (sub.freeze.daysUsed || 0) + (sub.freeze.reason !== 'service' ? credited : 0);
+    return {
+      subscription: {
+        ...sub,
+        endDate: addDays(sub.endDate, credited),
+        freeze: { ...sub.freeze, active: false, since: null, reason: null, daysUsed }
+      }
+    };
+  });
+  Object.assign(client, saved);
   return credited;
 }
 
@@ -228,24 +240,27 @@ export async function getTrainerClientBreakdown(trainerId, monthISO = null) {
 // клієнта, але можна вказати явно (картка тренера), щоб скасувати заняття
 // з тренером, з яким клієнт уже не працює (trainerId пакета змінився).
 export async function cancelTrainerSessions(client, count, trainerId) {
-  const pkg = client.trainerPackage;
-  if (!pkg) throw new Error('Немає пакету тренувань');
-  const tId = trainerId || pkg.trainerId;
   const n = Math.round(Number(count));
   if (!n || n < 1) throw new Error('Вкажіть кількість тренувань (мінімум 1)');
-  if (n > pkg.sessionsLeft) throw new Error('Недостатньо занять на рахунку клієнта');
-  const trainerPackage = { ...pkg, sessionsTotal: pkg.sessionsTotal - n, sessionsLeft: pkg.sessionsLeft - n };
-  // Лог зарплати і рахунок клієнта — в одній транзакції
-  await withTransaction([STORES.clients, STORES.trainerSessions], async (t) => {
+  // Лог зарплати і рахунок клієнта — в одній транзакції; перевірки — за
+  // свіжою копією клієнта з бази, а не за об'єктом з екрана
+  const saved = await withTransaction([STORES.clients, STORES.trainerSessions], async (t) => {
+    const fresh = await t.get(STORES.clients, client.id);
+    const pkg = fresh?.trainerPackage;
+    if (!pkg) throw new Error('Немає пакету тренувань');
+    if (n > pkg.sessionsLeft) throw new Error('Недостатньо занять на рахунку клієнта');
+    const tId = trainerId || pkg.trainerId;
     const log = await t.getAll(STORES.trainerSessions);
     const active = log
       .filter((l) => l.trainerId === tId && l.clientId === client.id && !l.cancelledAt)
       .sort((a, b) => b.date.localeCompare(a.date));
     if (n > active.length) throw new Error(`Зараховано лише ${active.length} тренувань з цим тренером, які ще не скасовано`);
     for (const l of active.slice(0, n)) await t.put(STORES.trainerSessions, { ...l, cancelledAt: new Date().toISOString() });
-    await t.put(STORES.clients, { ...client, trainerPackage });
+    const updated = { ...fresh, trainerPackage: { ...pkg, sessionsTotal: pkg.sessionsTotal - n, sessionsLeft: pkg.sessionsLeft - n } };
+    await t.put(STORES.clients, updated);
+    return updated;
   });
-  client.trainerPackage = trainerPackage;
+  Object.assign(client, saved);
   return n;
 }
 
@@ -297,15 +312,16 @@ export async function creditTrainerPackage(client, sessions, trainerId, t) {
 // введену кількість) — в обхід звичайного шляху через продаж/скасування
 // проведення. Прибрати, коли поточні розбіжності в залишках буде виправлено.
 export async function editTrainerPackage(client, { sessionsTotal, sessionsLeft }) {
-  const pkg = client.trainerPackage;
-  if (!pkg) throw new Error('Немає пакету тренувань');
   const total = Math.round(Number(sessionsTotal));
   const left = Math.round(Number(sessionsLeft));
   if (!Number.isFinite(total) || total < 0) throw new Error('Некоректна кількість занять');
   if (!Number.isFinite(left) || left < 0 || left > total) throw new Error('Залишок має бути від 0 до загальної кількості');
-  client.trainerPackage = { ...pkg, sessionsTotal: total, sessionsLeft: left };
-  await put(STORES.clients, client);
-  return client.trainerPackage;
+  const saved = await updateClient(client.id, (c) => {
+    if (!c.trainerPackage) throw new Error('Немає пакету тренувань');
+    return { trainerPackage: { ...c.trainerPackage, sessionsTotal: total, sessionsLeft: left } };
+  });
+  Object.assign(client, saved);
+  return saved.trainerPackage;
 }
 
 // Пише count записів у trainerSessions — «зарахування» тренеру (джерело
@@ -352,16 +368,7 @@ export async function sellTrainerPackage(client, { sessions, pricePerSession, tr
     card = method === 'card' ? total : 0;
   }
 
-  const existing = client.trainerPackage;
   const shiftId = await currentShiftId(); // до транзакції — див. db.js: withTransaction
-  const trainerPackage = {
-    sessionsTotal: (existing?.sessionsTotal || 0) + count,
-    sessionsLeft: (existing?.sessionsLeft || 0) + count,
-    pricePerSession: perSession,
-    trainerId: trainer.id,
-    trainerName: trainer.name,
-    purchasedAt: new Date().toISOString()
-  };
 
   const payment = {
     id: crypto.randomUUID(),
@@ -382,12 +389,24 @@ export async function sellTrainerPackage(client, { sessions, pricePerSession, tr
     shiftId
   };
   // Пакет клієнта, оплата й зарахування тренеру — разом або ніяк
-  await withTransaction([STORES.clients, STORES.payments, STORES.trainerSessions], async (t) => {
-    await t.put(STORES.clients, { ...client, trainerPackage });
+  // Залишок рахується від свіжої копії клієнта з бази (updateClient) — інакше
+  // два продажі з тієї самої відкритої картки «з'їли» б заняття першого
+  const saved = await withTransaction([STORES.clients, STORES.payments, STORES.trainerSessions], async (t) => {
+    const updated = await updateClient(client.id, (c) => ({
+      trainerPackage: {
+        sessionsTotal: (c.trainerPackage?.sessionsTotal || 0) + count,
+        sessionsLeft: (c.trainerPackage?.sessionsLeft || 0) + count,
+        pricePerSession: perSession,
+        trainerId: trainer.id,
+        trainerName: trainer.name,
+        purchasedAt: new Date().toISOString()
+      }
+    }), t);
     await t.put(STORES.payments, payment);
     await logTrainerSessions(t, { trainerId: trainer.id, trainerName: trainer.name, clientId: client.id, clientName: client.name, count });
+    return updated;
   });
-  client.trainerPackage = trainerPackage;
+  Object.assign(client, saved);
   return payment;
 }
 

@@ -157,6 +157,23 @@ export async function withTransaction(storeNames, fn) {
   return result;
 }
 
+// ── Зміна картки клієнта ──
+// Картка клієнта може бути відкрита на екрані довго, а тим часом клієнта
+// сканують на стійці (списується візит), продають йому заняття тощо. Запис
+// усього об'єкта з екрана повернув би старі значення. Тому зміни клієнта йдуть
+// лише через updateClient: свіжа копія читається з бази в тій самій
+// транзакції, change(fresh) повертає ЛИШЕ поля, які змінюються (або кидає
+// помилку перевірки — тоді не пишеться нічого), решта лишається як у базі.
+// t — транзакція виклику, якщо разом з клієнтом пишеться ще щось.
+export async function updateClient(id, change, t) {
+  if (!t) return withTransaction([STORES.clients], (tt) => updateClient(id, change, tt));
+  const fresh = await t.get(STORES.clients, id);
+  if (!fresh) throw new Error(`Клієнта ${id} не знайдено`);
+  const updated = { ...fresh, ...(change(fresh) || {}) };
+  await t.put(STORES.clients, updated);
+  return updated;
+}
+
 // ── Службове ──
 
 export async function getMeta(key, fallback = null) {
@@ -184,9 +201,9 @@ export async function nextCardId(prefix) {
 // після перенумерації не потрібен окремо готувати.
 // Одна транзакція: або картку перенесено разом з усією історією, або нічого
 // (інакше збій посередині лишав клієнта під двома номерами з розірваною
-// історією). updated — необов'язково: новий вміст картки (форма редагування
-// змінила й інші поля) — пишеться в тій самій транзакції.
-export async function renameClientCard(oldId, newId, updated = null) {
+// історією). patch — необов'язково: інші поля, змінені у формі редагування,
+// накладаються на свіжу копію з бази (див. updateClient) в тій самій транзакції.
+export async function renameClientCard(oldId, newId, patch = {}) {
   return withTransaction([STORES.clients, STORES.visits, STORES.payments, STORES.trainerSessions], async (t) => {
     const client = await t.get(STORES.clients, oldId);
     if (!client) throw new Error(`Картка ${oldId} не знайдена`);
@@ -196,7 +213,7 @@ export async function renameClientCard(oldId, newId, updated = null) {
       t.getAllByIndex(STORES.payments, 'clientId', oldId),
       t.getAll(STORES.trainerSessions)
     ]);
-    const record = { ...(updated || client), id: newId };
+    const record = { ...client, ...patch, id: newId };
     await t.put(STORES.clients, record);
     for (const v of visits) await t.put(STORES.visits, { ...v, clientId: newId });
     for (const p of payments) await t.put(STORES.payments, { ...p, clientId: newId });
