@@ -279,6 +279,14 @@ export async function deleteClientAnonymized(id) {
   });
 }
 
+// Службові записи (meta), що входять у бекап — це дані клубу, а не пристрою:
+// лічильник карток, список співробітників, ціна заняття з тренером, журнал
+// дій адміністратора. НЕ входять навмисно:
+// - cloudReport (адреса й токен Telegram-звітів) — секрет, а файли бекапу
+//   лежать на Google Диску; після відновлення на новому ПК вводиться заново;
+// - backupDirHandle, lastBackupAt — прив'язані до конкретного ПК і браузера;
+// - expiryReminderDismissedShiftId — тимчасова позначка банера нагадувань.
+
 // Повний знімок бази для бекапу (розділ 6)
 export async function exportSnapshot() {
   const [clients, visits, payments, tariffs, shifts, trainers, trainerSessions] = await Promise.all([
@@ -296,6 +304,10 @@ export async function exportSnapshot() {
     exportedAt: new Date().toISOString(),
     cardCounter: await getMeta('cardCounter', 0),
     staffList: await getMeta('staffList', []),
+    // null — ціну не змінювали (діє DEFAULT_TRAINER_PRICE), при відновленні
+    // поточне значення теж не чіпається
+    trainerPrice: await getMeta('trainerPrice', null),
+    adminLog: await getMeta('adminLog', []),
     clients, visits, payments, tariffs, shifts, trainers, trainerSessions
   };
 }
@@ -320,5 +332,9 @@ export async function importSnapshot(snap) {
     for (const l of snap.trainerSessions || []) await t.put(STORES.trainerSessions, l);
     await t.setMeta('cardCounter', snap.cardCounter || 0);
     await t.setMeta('staffList', snap.staffList || []);
+    // Бекапи, зроблені до 05.12.2026, ціни заняття й журналу не мають —
+    // тоді поточні значення на цьому ПК лишаються як були
+    if (snap.trainerPrice != null) await t.setMeta('trainerPrice', snap.trainerPrice);
+    if (Array.isArray(snap.adminLog)) await t.setMeta('adminLog', snap.adminLog);
   });
 }

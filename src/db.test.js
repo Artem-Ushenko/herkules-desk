@@ -87,6 +87,47 @@ describe('importSnapshot — відновлення з бекапу', () => {
   });
 });
 
+describe('бекап: службові записи', () => {
+  it('ціна заняття з тренером і журнал адміністратора — у бекапі й відновлюються', async () => {
+    await setMeta('trainerPrice', 550);
+    await setMeta('adminLog', [{ at: '2026-12-01T10:00:00.000Z', action: 'cancel-visit', details: { visitId: 'v1' } }]);
+    await setMeta('cloudReport', { url: 'https://script.example/exec', token: 'СЕКРЕТ' });
+    const snap = JSON.parse(JSON.stringify(await exportSnapshot())); // як у файлі
+    expect(snap.trainerPrice).toBe(550);
+    expect(snap.adminLog).toHaveLength(1);
+    expect(JSON.stringify(snap)).not.toContain('СЕКРЕТ');
+
+    await setMeta('trainerPrice', 300);
+    await setMeta('adminLog', []);
+    await importSnapshot(snap);
+    expect(await getMeta('trainerPrice')).toBe(550);
+    expect((await getMeta('adminLog'))[0].action).toBe('cancel-visit');
+    // секрет Telegram на цьому ПК не зачеплено
+    expect((await getMeta('cloudReport')).token).toBe('СЕКРЕТ');
+  });
+
+  it('старий бекап без цих полів не скидає поточну ціну й журнал', async () => {
+    await setMeta('trainerPrice', 450);
+    await setMeta('adminLog', [{ at: 'x', action: 'reopen-visit', details: {} }]);
+    const snap = await exportSnapshot();
+    delete snap.trainerPrice;
+    delete snap.adminLog;
+    await importSnapshot(snap);
+    expect(await getMeta('trainerPrice')).toBe(450);
+    expect(await getMeta('adminLog')).toHaveLength(1);
+  });
+
+  it('ціну не змінювали — у бекапі null, при відновленні нічого не перезаписується', async () => {
+    const { remove } = await import('./db.js');
+    await remove(STORES.meta, 'trainerPrice');
+    const snap = await exportSnapshot();
+    expect(snap.trainerPrice).toBeNull();
+    await setMeta('trainerPrice', 500);
+    await importSnapshot(snap);
+    expect(await getMeta('trainerPrice')).toBe(500);
+  });
+});
+
 describe('операції з клієнтом', () => {
   it('renameClientCard: переносить історію і зміни форми однією транзакцією', async () => {
     const c = await newClient({ name: 'Старе імʼя' });
