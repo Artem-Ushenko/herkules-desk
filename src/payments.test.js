@@ -32,7 +32,7 @@ vi.mock('./db.js', () => {
 const { STORES, get, getAll, put, clear } = await import('./db.js');
 const { sellSubscription, addTrainer, sellTrainerPackage } = await import('./subscriptions.js');
 const { cancelPayment, restorePayment, subscriptionBelongsToPayment } = await import('./payments.js');
-const { openShift, closeCurrentShift, summarize, getCurrentShift } = await import('./shifts.js');
+const { openShift, closeCurrentShift, summarize, getCurrentShift, expectedCashFor } = await import('./shifts.js');
 const { cancelledPaymentIds } = await import('./utils.js');
 
 const MONTH = { id: 't-month', title: 'Місяць', days: 30, visits: null, price: 800 };
@@ -224,5 +224,92 @@ describe('звіт зміни: ланцюжок скасувань', () => {
     ]);
     const closed = await closeCurrentShift('staff', 400);
     expect(closed.trainerSessions).toHaveLength(2);
+  });
+});
+
+describe('звіт зміни: виправлення оплат з минулих змін', () => {
+  async function freshShift(opening) {
+    if (await getCurrentShift()) await closeCurrentShift();
+    return (await openShift('Оксана', opening)).shift;
+  }
+
+  it('скасування вчорашньої оплати зменшує «має бути в касі» сьогодні', async () => {
+    await clear(STORES.payments);
+    const yesterday = await freshShift(0);
+    const client = await newClient();
+    const pay = await sellSubscription(client, MONTH, { startDate: '2026-12-01', method: 'cash' });
+    const closedYesterday = await closeCurrentShift('staff', 800);
+    expect(closedYesterday.cashTotal).toBe(800);
+    expect(closedYesterday.correctionCount).toBe(0);
+
+    const today = await freshShift(1000);
+    expect(yesterday.id).not.toBe(today.id);
+    await cancelPayment(pay, 'повернення');
+    const stats = await summarize(today);
+    expect(stats.cashTotal).toBe(0); // продажі сьогоднішньої зміни
+    expect(stats.paymentCount).toBe(0);
+    expect(stats.correctionCount).toBe(1);
+    expect(stats.correctionCash).toBe(-800);
+    expect(stats.correctionTotal).toBe(-800);
+    expect(expectedCashFor(today, stats)).toBe(200);
+
+    const closed = await closeCurrentShift('staff', 200);
+    expect(closed.expectedCash).toBe(200);
+    expect(closed.correctionCash).toBe(-800);
+  });
+
+  it('розділена оплата: повертаються обидві частини окремо', async () => {
+    await clear(STORES.payments);
+    await freshShift(0);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', cashAmount: 300, cardAmount: 500 });
+    await closeCurrentShift();
+
+    const today = await freshShift(500);
+    await cancelPayment(pay, 'повернення');
+    const stats = await summarize(today);
+    expect(stats.correctionCash).toBe(-300);
+    expect(stats.correctionCard).toBe(-500);
+    expect(expectedCashFor(today, stats)).toBe(200);
+  });
+
+  it('скасування й відновлення вчорашньої оплати в одну зміну — разом нуль', async () => {
+    await clear(STORES.payments);
+    await freshShift(0);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    await closeCurrentShift();
+
+    const today = await freshShift(500);
+    const cancel = await cancelPayment(pay, 'помилка');
+    await restorePayment(cancel);
+    const stats = await summarize(today);
+    expect(stats.correctionCount).toBe(2);
+    expect(stats.correctionCash).toBe(0);
+    expect(expectedCashFor(today, stats)).toBe(500);
+  });
+
+  it('скасування в ту ж зміну — не виправлення, а просто не рахується', async () => {
+    await clear(STORES.payments);
+    const shift = await freshShift(500);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    await cancelPayment(pay, 'помилка');
+    const stats = await summarize(shift);
+    expect(stats.cashTotal).toBe(0);
+    expect(stats.correctionCount).toBe(0);
+    expect(expectedCashFor(shift, stats)).toBe(500);
+  });
+
+  it('оплату скасували в ту ж зміну, а відновили наступного дня — гроші приходять у нову зміну', async () => {
+    await clear(STORES.payments);
+    await freshShift(0);
+    const pay = await sellSubscription(await newClient(), MONTH, { startDate: '2026-12-01', method: 'cash' });
+    const cancel = await cancelPayment(pay, 'помилка');
+    const closed = await closeCurrentShift();
+    expect(closed.cashTotal).toBe(0);
+
+    const today = await freshShift(0);
+    await restorePayment(cancel);
+    const stats = await summarize(today);
+    expect(stats.correctionCash).toBe(800);
+    expect(expectedCashFor(today, stats)).toBe(800);
   });
 });

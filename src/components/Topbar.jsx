@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { closeCurrentShift, summarize } from '../shifts.js';
+import { closeCurrentShift, summarize, expectedCashFor } from '../shifts.js';
 import { fmtMoney } from '../utils.js';
 
 const TABS = [
@@ -47,7 +47,7 @@ export default function Topbar({ screen, backupStatus, shift }) {
     }
   };
 
-  const expectedCash = closePreview ? (shift?.openingCash ?? 0) + closePreview.cashTotal : 0;
+  const expectedCash = closePreview ? expectedCashFor(shift, closePreview) : 0;
   const cashDelta = countedCash === '' ? null : Number(countedCash) - expectedCash;
 
   return (
@@ -83,6 +83,12 @@ export default function Topbar({ screen, backupStatus, shift }) {
               <li><span>Оплат разом</span><strong>{closePreview.paymentCount} на {fmtMoney(closePreview.total)}</strong></li>
               <li><span>· готівкою</span><strong>{fmtMoney(closePreview.cashTotal)}</strong></li>
               <li><span>· карткою</span><strong>{fmtMoney(closePreview.cardTotal)}</strong></li>
+              {closePreview.correctionCount > 0 && (
+                <li title="Скасування чи відновлення оплат, проданих у минулих змінах, проведені в цю зміну — гроші повернули клієнту (або він заплатив знову) саме зараз">
+                  <span>Виправлення оплат з минулих змін ({closePreview.correctionCount})</span>
+                  <strong>{fmtMoney(closePreview.correctionTotal)} (💵 {fmtMoney(closePreview.correctionCash)} · 💳 {fmtMoney(closePreview.correctionCard)})</strong>
+                </li>
+              )}
               <li><span>Розмінна на початку</span><strong>{fmtMoney(shift.openingCash ?? 0)}</strong></li>
               <li><span>Має бути в касі</span><strong>{fmtMoney(expectedCash)}</strong></li>
             </ul>

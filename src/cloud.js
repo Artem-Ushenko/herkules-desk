@@ -53,6 +53,10 @@ export function formatShiftCloseReport(shift) {
     `💰 Оплат разом: ${shift.paymentCount} на суму <b>${money(shift.total)}</b> ` +
       `(готівка ${money(shift.cashTotal)} · картка ${money(shift.cardTotal)})`
   ];
+  if (shift.correctionCount) {
+    lines.push(`↩️ Виправлення оплат з минулих змін: ${shift.correctionCount} на суму ${money(shift.correctionTotal)} ` +
+      `(готівка ${money(shift.correctionCash)} · картка ${money(shift.correctionCard)})`);
+  }
   // Записи змін, закритих до появи поля, його не мають — рядок просто не пишеться
   if (shift.trainerSessions?.length) {
     lines.push('🤝 Персональні тренування: ' +

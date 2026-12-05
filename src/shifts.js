@@ -67,20 +67,41 @@ export async function summarize(shift) {
     getAll(STORES.trainers)
   ]);
 
-  // Скасовані оплати не рахуються у звіті зовсім — ні сума, ні кількість:
-  // ні сам скасований платіж, ні компенсуючий запис скасування/відновлення
-  // (SalesScreen.jsx reversalPayment) — це бухгалтерське коригування, а не
-  // нова оплата. Стан («скасовано й не відновлено») визначається по ВСІХ
-  // платежах, а не лише цієї зміни — скасувати можна й оплату з минулої
-  // зміни (SalesScreen фільтрує лише по даті, не по зміні).
-  // Ланцюжок скасування/відновлення може бути будь-якої довжини (utils.js).
+  // Продажі зміни: скасовані оплати цієї зміни не рахуються зовсім — ні сума,
+  // ні кількість, ні компенсуючі записи до них (payments.js). Стан («скасовано
+  // й не відновлено») визначається по ВСІХ платежах, ланцюжок скасування/
+  // відновлення може бути будь-якої довжини (utils.js). Виправлення оплат з
+  // минулих змін рахуються окремо — corrections нижче.
   const cancelledIds = cancelledPaymentIds(allPayments);
   const counted = shiftPayments.filter((p) => !p.reversalOf && !cancelledIds.has(p.id));
 
   // cashAmount/cardAmount — платежі після впровадження розділеної оплати;
   // старі записи (лише method+amount) рахуються цілком одним способом.
-  const cashTotal = counted.reduce((sum, p) => sum + (p.cashAmount ?? (p.method === 'cash' ? p.amount : 0)), 0);
-  const cardTotal = counted.reduce((sum, p) => sum + (p.cardAmount ?? (p.method === 'card' ? p.amount : 0)), 0);
+  // Компенсуючі записи мають від'ємні суми (скасування) або додатні (відновлення).
+  const cashOf = (p) => p.cashAmount ?? (p.method === 'cash' ? p.amount : 0);
+  const cardOf = (p) => p.cardAmount ?? (p.method === 'card' ? p.amount : 0);
+  const cashTotal = counted.reduce((sum, p) => sum + cashOf(p), 0);
+  const cardTotal = counted.reduce((sum, p) => sum + cardOf(p), 0);
+
+  // Виправлення оплат з МИНУЛИХ змін (скасування чи відновлення, проведене в
+  // цю зміну, а сама оплата — з іншої, вже закритої). Та зміна вже закрита і
+  // її звіт надіслано — тож рух грошей (повернення клієнту чи повторна оплата)
+  // відбувається зараз, у цій касі, і має впливати на «має бути в касі».
+  // Виправлення в межах тієї ж зміни сюди не входять — там оплата просто не
+  // рахується в counted (вище).
+  const byId = new Map(allPayments.map((p) => [p.id, p]));
+  const rootOf = (p) => {
+    const seen = new Set();
+    let cur = p;
+    while (cur.reversalOf && byId.has(cur.reversalOf) && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      cur = byId.get(cur.reversalOf);
+    }
+    return cur;
+  };
+  const corrections = shiftPayments.filter((p) => p.reversalOf && rootOf(p).shiftId !== shift.id);
+  const correctionCash = corrections.reduce((sum, p) => sum + cashOf(p), 0);
+  const correctionCard = corrections.reduce((sum, p) => sum + cardOf(p), 0);
 
   // Покупка абонемента (tariffId ставить лише sellSubscription, на відміну
   // від пакета тренера) — окремо від простого візиту за вже придбаним
@@ -115,13 +136,23 @@ export async function summarize(shift) {
     paymentCount: counted.length,
     cashTotal,
     cardTotal,
-    total: cashTotal + cardTotal
+    total: cashTotal + cardTotal,
+    correctionCount: corrections.length,
+    correctionCash,
+    correctionCard,
+    correctionTotal: correctionCash + correctionCard
   };
+}
+
+// Скільки готівки має бути в касі: розмінна + готівкові продажі зміни +
+// готівкова частина виправлень оплат з минулих змін (повернення — мінус).
+export function expectedCashFor(shift, stats) {
+  return (shift.openingCash ?? 0) + stats.cashTotal + (stats.correctionCash ?? 0);
 }
 
 async function closeRecord(shift, closedBy, countedCash = null) {
   const stats = await summarize(shift);
-  const expectedCash = (shift.openingCash ?? 0) + stats.cashTotal;
+  const expectedCash = expectedCashFor(shift, stats);
   const closed = {
     ...shift,
     closedAt: Date.now(),

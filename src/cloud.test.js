@@ -54,6 +54,14 @@ describe('formatShiftCloseReport', () => {
     expect(text).toContain('🤝 Персональні тренування: Зоряна 1 тренування, Маргарита 2 тренування, Олег 5 тренувань');
   });
 
+  it('виправлення оплат з минулих змін — окремий рядок, лише якщо були', () => {
+    expect(formatShiftCloseReport(closedShift)).not.toContain('минулих змін');
+    const text = formatShiftCloseReport({
+      ...closedShift, correctionCount: 1, correctionTotal: -800, correctionCash: -800, correctionCard: 0
+    });
+    expect(text).toContain('↩️ Виправлення оплат з минулих змін: 1 на суму -800');
+  });
+
   it('без тренувань (і в старих записах змін) — рядка немає', () => {
     expect(formatShiftCloseReport(closedShift)).not.toContain('Персональні тренування');
     expect(formatShiftCloseReport({ ...closedShift, trainerSessions: [] })).not.toContain('Персональні тренування');
